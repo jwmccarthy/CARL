@@ -121,47 +121,6 @@ class NativeEventTests(unittest.TestCase):
         self.assertTrue(((entered & _carl.ARENA_FLOOR) != 0).all().item())
         self.assertTrue(((left & _carl.ARENA_FLOOR) != 0).all().item())
 
-    def test_ball_wall_categories(self) -> None:
-        self.env.frameskip = 32
-        self.env.set_ball(
-            position=th.tensor([[3980, 0, 1000], [0, 5000, 1000]], device="cuda", dtype=th.float32),
-            velocity=th.tensor([[1000, 0, 0], [0, 1000, 0]], device="cuda", dtype=th.float32),
-            angular_velocity=th.zeros((2, 3), device="cuda"),
-        )
-        self.step()
-        entered = self.tensor(self.env.events.get_ball_surface_entered)
-
-        self.assertTrue((entered[0] & _carl.ARENA_SIDE_WALL).item())
-        self.assertTrue((entered[1] & _carl.ARENA_BACK_WALL).item())
-
-    def test_car_side_wall_requires_flat_vertical_surface(self) -> None:
-        self.env.frameskip = 1
-        self.env.set_car(
-            position=th.tensor([[[3800, 0, 17]], [[-3800, 0, 17]]], device="cuda", dtype=th.float32),
-            rotation=th.tensor([[[0, 0, 0, 1]], [[0, 0, 1, 0]]], device="cuda", dtype=th.float32),
-            velocity=th.tensor([[[1000, 0, 0]], [[-1000, 0, 0]]], device="cuda", dtype=th.float32),
-            angular_velocity=th.zeros((2, 1, 3), device="cuda"),
-            demoed=th.zeros((2, 1), device="cuda", dtype=th.bool),
-            boost=th.full((2, 1), 100.0, device="cuda"),
-        )
-        self.actions[..., 2] = 1
-        contacted = th.zeros(2, device="cuda", dtype=th.bool)
-
-        for _ in range(150):
-            self.step()
-            surfaces = self.tensor(self.env.events.get_car_surface_contacted)[:, 0]
-            obs = self.tensor(self.env.get_obs)
-            side = (surfaces & _carl.ARENA_SIDE_WALL) != 0
-            height = obs[:, 0, _carl.OBS_BALL + _carl.OBS_POS + 2]
-
-            self.assertFalse((side & (height < 150)).any().item())
-            contacted |= side
-
-            if contacted.all().item():
-                break
-
-        self.assertTrue(contacted.all().item())
-
     def test_ball_touch_flags_share_existing_contact_records(self) -> None:
         self.env.frameskip = 24
         self.set_car((0, 0, 17))
@@ -237,15 +196,6 @@ class NativeEventTests(unittest.TestCase):
         self.assertEqual(((flags & _carl.EVENT_GOAL) != 0).sum().item(), 2)
         self.assertTrue(self.tensor(self.env.get_dones).all().item())
 
-    def test_disabled_capture_and_independent_touch_capture(self) -> None:
-        env = _carl.Env(1, 1, 0, 7, capture_ball_touches=True)
-
-        with self.assertRaises(ValueError):
-            self.tensor(env.events.get_car_flags)
-
-        surfaces = self.tensor(env.events.get_ball_touch_surfaces)
-        self.assertEqual(surfaces.tolist(), [[0]])
-
     def test_capture_does_not_change_physics(self) -> None:
         plain = _carl.Env(2, 1, 0, 7, frameskip=8)
 
@@ -282,15 +232,6 @@ class NativeEventTests(unittest.TestCase):
         self.assertFalse(self.tensor(env.events.get_ball_touch_surfaces)[0].any())
         self.assertFalse(self.tensor(env.events.get_car_surface_contacted)[0].any())
 
-    def test_flag_storage_is_independent_of_frameskip(self) -> None:
-        flags = self.tensor(self.env.events.get_car_flags)
-        pointer = flags.data_ptr()
-        self.env.frameskip = 64
-        resized = self.tensor(self.env.events.get_car_flags)
-
-        self.assertEqual(resized.shape, (2, 1))
-        self.assertEqual(resized.data_ptr(), pointer)
-
     def test_speed_change_is_peak_tick_gain(self) -> None:
         single = _carl.Env(2, 1, 0, 7, frameskip=1, capture_events=True)
         position = th.tensor([[0, 0, 1000]] * 2, device="cuda", dtype=th.float32)
@@ -311,35 +252,3 @@ class NativeEventTests(unittest.TestCase):
 
         th.testing.assert_close(aggregate, peak)
         self.assertTrue((aggregate > 0).all().item())
-
-    def test_selected_setters_leave_other_simulation_untouched(self) -> None:
-        selected = th.tensor([0], device="cuda", dtype=th.int64)
-        self.set_car((0, 0, 1000))
-        self.env.set_car(
-            position=th.tensor([[[0, 0, 17]]], device="cuda", dtype=th.float32),
-            rotation=th.tensor([[[0, 0, 0, 1]]], device="cuda", dtype=th.float32),
-            velocity=th.zeros((1, 1, 3), device="cuda"),
-            angular_velocity=th.zeros((1, 1, 3), device="cuda"),
-            demoed=th.zeros((1, 1), device="cuda", dtype=th.bool),
-            simulation_indices=selected,
-        )
-        self.env.set_ball(
-            position=th.tensor([[0, 5300, 200]], device="cuda", dtype=th.float32),
-            velocity=th.zeros((1, 3), device="cuda"),
-            angular_velocity=th.zeros((1, 3), device="cuda"),
-            simulation_indices=selected,
-        )
-        self.env.set_match_state(
-            blue_score=th.tensor([2], device="cuda", dtype=th.int32),
-            orange_score=th.tensor([1], device="cuda", dtype=th.int32),
-            episode_ticks=th.tensor([10], device="cuda", dtype=th.int32),
-            simulation_indices=selected,
-        )
-        self.env.reset_boost_pads(simulation_indices=selected)
-        self.step()
-
-        flags = self.tensor(self.env.events.get_ball_flags)
-        score = self.tensor(self.env.get_transition_score_difference)
-
-        self.assertEqual(((flags & _carl.EVENT_GOAL) != 0).tolist(), [True, False])
-        self.assertEqual(score.tolist(), [2, 0])

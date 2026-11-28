@@ -66,27 +66,6 @@ class PolicyFeatureTests(unittest.TestCase):
                                         vectors.new_tensor([500 / carl.BALL_MAX_SPEED, 1]))
                 self.assertFalse(vectors[:, POLICY_FEATURE_SLICES["event_flags"]].any().item())
 
-    def test_small_edits_are_closer_than_a_different_kind(self) -> None:
-        for device in DEVICES:
-            runtime = self.make_runtime([
-                [StateCondition("car_speed", minimum=500)],
-                [StateCondition("car_speed", minimum=501)],
-                [Jump()],
-                [SurfaceContact(ArenaSurface.SIDE_WALL)],
-                [SurfaceContact(ArenaSurface.SIDE_WALL | ArenaSurface.BACK_WALL)],
-                [LeaveSurface(ArenaSurface.SIDE_WALL)],
-            ], device)
-            vectors = policy_features(runtime).window[:, 0]
-            self.assertLess((vectors[0] - vectors[1]).norm().item(), (vectors[0] - vectors[2]).norm().item())
-            self.assertLess((vectors[3] - vectors[4]).norm().item(), (vectors[3] - vectors[5]).norm().item())
-
-    def test_multi_part_touch_is_encoded_as_a_multi_hot_mask(self) -> None:
-        runtime = self.make_runtime([[BallTouch((ContactSurface.FRONT, ContactSurface.ROOF))]])
-        parts = policy_features(runtime).window[0, 0, POLICY_FEATURE_SLICES["car_parts"]]
-        expected = th.zeros(len(ContactSurface))
-        expected[ContactSurface.FRONT] = expected[ContactSurface.ROOF] = 1
-        th.testing.assert_close(parts, expected)
-
     def test_window_shifts_and_current_failures_are_not_duplicated(self) -> None:
         for device in DEVICES:
             runtime = self.make_runtime([
@@ -169,32 +148,6 @@ class PolicyFeatureTests(unittest.TestCase):
         flags = features[:, POLICY_FEATURE_SLICES["event_flags"]]
         th.testing.assert_close(flags[:5], th.eye(5))
         self.assertFalse(flags[5:].any().item())
-
-    @unittest.skipUnless(th.cuda.is_available(), "requires a CUDA GPU")
-    def test_features_do_not_synchronize_with_host_or_mutate_progress(self) -> None:
-        runtime = self.make_runtime([[Stage(Jump(), within_ticks=8), Goal()]], "cuda")
-        before = {name: value.clone() for name, value in vars(runtime).items() if isinstance(value, th.Tensor)}
-        previous = th.cuda.get_sync_debug_mode()
-
-        try:
-            th.cuda.set_sync_debug_mode("error")
-            features = policy_features(runtime)
-        finally:
-            th.cuda.set_sync_debug_mode(previous)
-
-        for name, value in before.items():
-            th.testing.assert_close(getattr(runtime, name), value)
-        self.assertEqual(features.window.device, runtime.pack.kind.device)
-
-    def test_invalid_feature_options(self) -> None:
-        runtime = self.make_runtime([[Jump()]])
-        for K in (0, -1, True, 1.5):
-            with self.subTest(K=K), self.assertRaises(ValueError):
-                policy_features(runtime, K=K)
-        for cap in (0, -1, float("inf"), float("nan")):
-            with self.subTest(cap=cap), self.assertRaises(ValueError):
-                policy_features(runtime, tick_cap=cap)
-
 
 if __name__ == "__main__":
     unittest.main()

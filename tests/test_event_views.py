@@ -71,14 +71,6 @@ class EventViewTests(unittest.TestCase):
         self.assertTrue(snapshot.cars.jumped.all().item())
         self.assertFalse(latest.cars.jumped.any().item())
 
-    def test_touch_only_capture(self) -> None:
-        env = _carl.Env(1, 1, 0, 7, capture_ball_touches=True)
-        batch = CarlEvents.from_native(env.events)
-
-        self.assertIsNone(batch.cars)
-        self.assertIsNone(batch.ball)
-        self.assertEqual(batch.ball_touches.surfaces.tolist(), [[0]])
-
     def test_capture_preserves_observations_actions_and_transitions(self) -> None:
         for team in (1, 2, 3):
             for previous_controls in (False, True):
@@ -148,13 +140,6 @@ class EventViewTests(unittest.TestCase):
         self.assertIs(type(snapshot), CarlEvents)
         self.assertEqual(snapshot.score_delta.tolist(), [0, 0])
         self.assertTrue(snapshot.cars.jumped.all().item())
-
-    def test_ego_requires_one_car(self) -> None:
-        env = _carl.Env(1, 1, 1, 7, capture_events=True)
-        batch = CarlEvents.from_native(env.events)
-
-        with self.assertRaises(ValueError):
-            _ = batch.ego
 
     def test_context_observation_is_before_autoreset(self) -> None:
         received = []

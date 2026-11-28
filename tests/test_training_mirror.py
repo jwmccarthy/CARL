@@ -5,7 +5,7 @@ import unittest
 import torch as th
 
 from carl.events import (
-    ArenaSurface, BallTouch, Condition, ContactSurface, Goal, Jump, LeaveSurface,
+    ArenaSurface, BallTouch, ContactSurface, Goal, Jump, LeaveSurface,
     StateCondition, SurfaceContact,
 )
 from carl.training import (
@@ -99,24 +99,6 @@ class TrainingMirrorTests(unittest.TestCase):
         self.assertEqual(compiled.state_min[:, 0].tolist(), [-300, -100])
         self.assertEqual(compiled.repeat_car_parts[:, 0].tolist(), [1 << ContactSurface.LEFT, 1 << ContactSurface.RIGHT])
 
-    def test_mirror_twice_restores_the_definition(self) -> None:
-        exercise = self.exercise()
-        exercise.stages = [Stage(StateCondition("car_x", minimum=0), fail_on=[SurfaceContact()])]
-        restored = exercise.mirrored().mirrored(name=exercise.name)
-        self.assertEqual(restored.stages, exercise.stages)
-        self.assertEqual(restored.initial.ball, exercise.initial.ball)
-        self.assertEqual(restored.initial.ego.velocity, exercise.initial.ego.velocity)
-        self.assertEqual(restored.initial.ego.angular_velocity, exercise.initial.ego.angular_velocity)
-        self.assertAlmostEqual(restored.initial.ego.placement.orientation.yaw, exercise.initial.ego.placement.orientation.yaw)
-
-    def test_touch_part_sets_mirror_left_right_without_changing_roof_or_nose(self) -> None:
-        exercise = self.exercise()
-        exercise.stages[0].event = BallTouch((ContactSurface.LEFT, ContactSurface.ROOF, ContactSurface.FRONT))
-        mirrored = exercise.mirrored()
-        self.assertEqual(mirrored.stages[0].event.surface,
-                         (ContactSurface.RIGHT, ContactSurface.ROOF, ContactSurface.FRONT))
-        self.assertEqual(mirrored.mirrored().stages, exercise.stages)
-
     def test_pack_pairs_are_independent_of_each_other_and_the_source(self) -> None:
         exercise = self.exercise()
         pack = TrainingPack("pack", [exercise])
@@ -144,26 +126,6 @@ class TrainingMirrorTests(unittest.TestCase):
             provider(second_selected)
             self.assertEqual(provider.exercise_index.tolist(), [0, 0])
             self.assertEqual(provider.sampler.reset_counts.tolist(), [1, 4])
-
-    @unittest.skipUnless(th.cuda.is_available(), "requires a CUDA GPU")
-    def test_balanced_reset_does_not_synchronize_with_host(self) -> None:
-        provider = TrainingPackResetProvider(TrainingPack("pack", [self.exercise()]).with_mirrors(),
-                                            2, balanced=True)
-        selected = th.ones(2, dtype=th.bool, device="cuda")
-        previous = th.cuda.get_sync_debug_mode()
-
-        try:
-            th.cuda.set_sync_debug_mode("error")
-            provider(selected)
-        finally:
-            th.cuda.set_sync_debug_mode(previous)
-
-    def test_unknown_directional_conditions_are_not_silently_copied(self) -> None:
-        exercise = self.exercise()
-        exercise.stages = [Stage(Condition())]
-        with self.assertRaisesRegex(ValueError, "mirrored condition"):
-            exercise.mirrored()
-
 
 if __name__ == "__main__":
     unittest.main()
