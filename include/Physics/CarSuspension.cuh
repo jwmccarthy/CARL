@@ -291,7 +291,7 @@ CARL_D CARL_FI void applySuspAggregate(
         * (CAR_AUTOROLL_TORQUE * PHYS_DT);
 }
 
-CARL_D __noinline__ void applyCarSuspension(
+CARL_D CARL_FI void applyCarSuspension(
     SolverBody& body,
     Workspace* __restrict__ space,
     const int carIdx,

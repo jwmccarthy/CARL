@@ -156,6 +156,8 @@ struct CarSuspension
     DeviceArray<float> rayDist;
     DeviceArray<Vec3>  rayNormal;
 
+    DeviceArray<unsigned long long> arenaHitKey;
+
     DeviceArray<float> brakeFactor;
     DeviceArray<float> brakeFactorPrev;
     DeviceArray<float> throttleVal;
@@ -173,7 +175,8 @@ struct CarSuspension
 
     CarSuspension(int nTotalCars)
         : totalWheels(nTotalCars * NUM_WHEELS), rayDist(totalWheels)
-        , rayNormal(totalWheels), brakeFactor(nTotalCars)
+        , rayNormal(totalWheels), arenaHitKey(totalWheels)
+        , brakeFactor(nTotalCars)
         , brakeFactorPrev(nTotalCars), throttleVal(nTotalCars)
         , rawThrottle(nTotalCars), handbrakeVal(nTotalCars)
         , steerAngle(nTotalCars), steerAnglePrev(nTotalCars)

@@ -1,8 +1,9 @@
 #pragma once
 
+#include "RLConstants.cuh"
+#include "State/Events.cuh"
 #include "State/GameState.cuh"
 #include "State/Workspace.cuh"
-#include "RLConstants.cuh"
 #include "Physics/SuspensionUtils.cuh"
 
 struct ControlCtx
@@ -20,9 +21,18 @@ struct ControlCtx
     bool onGround;
     bool jumpPressed;
 
+    EventBuffer events;
+
+    CarInternalState s;
+
     CARL_D CARL_FI CarInternalState& internal()
     {
-        return state->cars.internal[carIdx];
+        return s;
+    }
+
+    CARL_D CARL_FI const CarInternalState& internal() const
+    {
+        return s;
     }
 
     CARL_D CARL_FI const CarControls& input() const
@@ -55,12 +65,14 @@ CARL_D CARL_FI int countWheelContacts(const ControlCtx& ctx)
 CARL_D CARL_FI ControlCtx makeControlCtx(
     GameState* state,
     Workspace* space,
-    int carIdx)
+    int carIdx,
+    EventBuffer events = {})
 {
     ControlCtx ctx{};
     ctx.state = state;
     ctx.space = space;
     ctx.carIdx = carIdx;
+    ctx.events = events;
 
     ctx.rot = Quat::ldg(state->cars.rot[carIdx]);
     ctx.fwd = ctx.rot.toWorld(WORLD_X);
@@ -71,6 +83,8 @@ CARL_D CARL_FI ControlCtx makeControlCtx(
     // Three suspension contacts count as fully grounded.
     ctx.wheelConCount = countWheelContacts(ctx);
     ctx.onGround = ctx.wheelConCount >= 3;
+
+    ctx.s = state->cars.internal[carIdx];
 
     CarInternalState& s = ctx.internal();
     const CarControls& c = ctx.input();

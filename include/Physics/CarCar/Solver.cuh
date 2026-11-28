@@ -184,7 +184,7 @@ CARL_D CARL_FI void resolvePairSplit(
     applyPairImpulse(bodyA, bodyB, row, impulse, true);
 }
 
-CARL_D __noinline__ void solvePairContacts(
+CARL_D CARL_FI void solvePairContacts(
     SolverBody& bodyA,
     SolverBody& bodyB,
     const CarCarContact* contacts,
