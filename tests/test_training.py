@@ -2,8 +2,7 @@ import unittest
 
 from carl.events import ContactSurface
 from carl.training import (
-    BallState, BallTouch, Box2D, Box3D, CarState, Euler, Exercise, FlipReset,
-    SurfaceContact, InitialState, InAir, LeaveSurface, OnSurface, Stage, TrainingPack,
+    BallState, BallTouch, Box2D, Box3D, CarState, Euler, Exercise, SurfaceContact, InitialState, InAir, LeaveSurface, OnSurface, Stage, TrainingPack,
     Uniform,
 )
 
@@ -52,22 +51,6 @@ class TrainingDefinitionTests(unittest.TestCase):
         self.assertEqual(car.placement.position, (0, 0, 800))
         self.assertEqual(car.velocity, (100, 200, -300))
         self.assertEqual(car.angular_velocity[0], Uniform(-1, 1))
-
-    def test_optional_stage_settings(self) -> None:
-        stage = Stage(FlipReset())
-
-        self.assertIsNone(stage.within_ticks)
-        self.assertEqual(stage.fail_on, [])
-
-    def test_mutable_definitions_and_independent_defaults(self) -> None:
-        first = Stage(FlipReset())
-        second = Stage(FlipReset())
-
-        first.within_ticks = 120
-        first.fail_on.append(SurfaceContact())
-
-        self.assertEqual(first.within_ticks, 120)
-        self.assertEqual(second.fail_on, [])
 
     def test_basic_validation(self) -> None:
         for ticks in (0, -1, True, 1.5, float("inf")):

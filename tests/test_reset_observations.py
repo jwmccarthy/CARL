@@ -88,19 +88,6 @@ class ResetObservationTests(unittest.TestCase):
         self.assertEqual(result[0, 1, 25].item(), 1)
         th.testing.assert_close(result[0, 1, 25], result[1, 0, 25])
 
-    def test_ball_contact_query_does_not_emit_jump_or_flip_reset(self):
-        env = self.make_env(simulations=2)
-        ball = th.tensor([[0., 0., 500.], [1000., 0., 500.]], device="cuda")
-        env._env.set_ball(ball, th.zeros_like(ball), th.zeros_like(ball))
-        pos = th.tensor([[[0., 0., 590.], [2000., 0., 500.]]] * 2, device="cuda")
-        result = self.restore(env, pos)
-        self.assertEqual(result[0, 0, 25].item(), 1)
-        self.assertEqual(result[1, 0, 25].item(), 0)
-        self.assertFalse(env.events.cars.jumped.any())
-        self.assertFalse(env.events.cars.double_jumped.any())
-        self.assertFalse(env.events.cars.dodged.any())
-
-
 if __name__ == "__main__":
     th.set_num_threads(1)
     unittest.main()

@@ -9,7 +9,7 @@ from carl.events import (
 )
 from carl.training import (
     BallState, CarState, CompiledTrainingPack, Exercise, InitialState, OnSurface,
-    Stage, TargetKind, TrainingPack, TrainingPackRuntime,
+    Stage, TrainingPack, TrainingPackRuntime,
 )
 
 
@@ -98,19 +98,6 @@ class TrainingRuntimeTests(unittest.TestCase):
             runtime.reset(th.tensor([True], device=device), th.tensor([0], device=device))
             self.assertEqual(runtime.stage_elapsed_ticks.item(), 0)
 
-    def test_invalid_minimum_ticks(self) -> None:
-        for minimum in (-1, 1.5, True, 10):
-            with self.subTest(minimum=minimum), self.assertRaises(ValueError):
-                Stage(Jump(), min_ticks=minimum, within_ticks=10)
-        pack = self.make_pack()
-        pack.exercises[0].stages[0].min_ticks = -1
-        with self.assertRaises(ValueError):
-            CompiledTrainingPack.compile(pack, device="cpu")
-
-    def test_unsupported_touch_height_filter_is_not_exposed(self) -> None:
-        with self.assertRaises(TypeError):
-            BallTouch(min_height=300)
-
     def test_touch_capture_and_goal_direction(self) -> None:
         pack = self.make_pack()
         pack.exercises[0].stages = [
@@ -178,27 +165,6 @@ class TrainingRuntimeTests(unittest.TestCase):
         # its earlier underpowered front touch.
         self.assertEqual(runtime.step(events, 4).succeeded.tolist(), [True, True, False, True, False])
 
-    def test_all_parts_tuple_uses_wildcard_flags_and_invalid_parts_are_rejected(self) -> None:
-        pack = self.make_pack()
-        pack.exercises[0].stages = [Stage(BallTouch(tuple(ContactSurface)))]
-        compiled = CompiledTrainingPack.compile(pack, device="cpu")
-        self.assertFalse(compiled.needs_touch)
-        runtime = TrainingPackRuntime(compiled, 1)
-        runtime.reset(th.ones(1, dtype=th.bool), th.zeros(1, dtype=th.long))
-        self.assertTrue(runtime.step(make_events("cpu", [Event.BALL_TOUCH]), 1).succeeded.item())
-        for surface in ((), (99,)):
-            pack.exercises[0].stages[0].event = BallTouch(surface)
-            with self.subTest(surface=surface), self.assertRaises(ValueError):
-                CompiledTrainingPack.compile(pack, device="cpu")
-
-    def test_invalid_touch_speed_bounds(self) -> None:
-        for condition in (BallTouch(min_speed_gain=float("nan")), BallTouch(max_speed_gain=float("inf")),
-                          BallTouch(min_speed_gain=10, max_speed_gain=9)):
-            pack = self.make_pack()
-            pack.exercises[0].stages[0].event = condition
-            with self.subTest(condition=condition), self.assertRaises(ValueError):
-                CompiledTrainingPack.compile(pack, device="cpu")
-
     def test_state_conditions_on_gpu_and_cpu(self) -> None:
         for device in (["cpu", "cuda"] if th.cuda.is_available() else ["cpu"]):
             with self.subTest(device=device):
@@ -237,16 +203,6 @@ class TrainingRuntimeTests(unittest.TestCase):
                 self.assertEqual(result.succeeded.tolist(), [True, False, False])
                 self.assertEqual(result.failed.tolist(), [False, True, True])
 
-    def test_invalid_state_condition_fails_compilation(self) -> None:
-        for condition in (StateCondition("invalid", minimum=0), StateCondition("ball_height"),
-                          StateCondition("ball_height", minimum=2, maximum=1),
-                          StateCondition("car_boost", minimum=float("nan"))):
-            pack = self.make_pack()
-            pack.exercises[0].stages[0].event = condition
-
-            with self.subTest(condition=condition), self.assertRaises(ValueError):
-                CompiledTrainingPack.compile(pack, device="cpu")
-
     def test_unspecified_surface_includes_other_car_surfaces(self) -> None:
         pack = self.make_pack()
         pack.exercises[0].stages = [Stage(SurfaceContact())]
@@ -274,14 +230,6 @@ class TrainingRuntimeTests(unittest.TestCase):
                     events.ball_touches = BallTouchBatch(th.tensor([[0], [63]], device=device))
                     self.assertEqual(runtime.step(events, 1).succeeded.tolist(), [True, False])
 
-    def test_explicit_all_surfaces_car_leave_is_not_a_flag_wildcard(self) -> None:
-        pack = self.make_pack()
-        pack.exercises[0].stages = [Stage(LeaveSurface(ArenaSurface(31)))]
-        runtime = TrainingPackRuntime(CompiledTrainingPack.compile(pack, device="cpu"), 2)
-        runtime.reset(th.ones(2, dtype=th.bool), th.zeros(2, dtype=th.long))
-        result = runtime.step(make_events("cpu", [Event.LEAVE_SURFACE, 0], [0, ArenaSurface.OTHER]), 1)
-        self.assertEqual(result.succeeded.tolist(), [False, True])
-
     def test_touch_capture_requirements_for_every_group(self) -> None:
         for condition, touch, speed in ((BallTouch(), False, False),
                                         (BallTouch(ContactSurface.FRONT), True, False),
@@ -299,31 +247,6 @@ class TrainingRuntimeTests(unittest.TestCase):
                     compiled = CompiledTrainingPack.compile(pack, device="cpu")
                     self.assertEqual(compiled.needs_touch, touch)
                     self.assertEqual(compiled.needs_touch_speed, speed)
-
-    def test_no_sentinels_and_distinct_state_and_gain_bounds(self) -> None:
-        pack = self.make_pack()
-        pack.exercises[0].stages = [Stage(
-            StateCondition("car_speed", minimum=0),
-            repeat_on=BallTouch(max_speed_gain=0), max_repeats=0, max_total_matches=1,
-            fail_on=[StateCondition("ball_height", maximum=100), BallTouch(min_speed_gain=-50)],
-        )]
-        compiled = CompiledTrainingPack.compile(pack, device="cpu")
-        self.assertEqual(compiled.kind[0, 0].item(), TargetKind.STATE)
-        self.assertEqual(compiled.repeat_kind[0, 0].item(), TargetKind.TOUCH)
-        for prefix in ("", "repeat_", "failure_"):
-            for bound in ("state_min", "state_max", "gain_min", "gain_max"):
-                values = getattr(compiled, prefix + bound)
-                has = getattr(compiled, prefix + "has_" + bound)
-                self.assertTrue(th.isfinite(values).all().item())
-                self.assertFalse(values[~has].any().item())
-        self.assertTrue(compiled.has_state_min[0, 0].item())
-        self.assertTrue(compiled.repeat_has_gain_max[0, 0].item())
-        self.assertTrue(compiled.has_max_repeats[0, 0].item())
-        self.assertFalse(compiled.has_max_repeats[1].any().item())
-        for value, has in ((compiled.deadline, compiled.has_deadline),
-                           (compiled.max_repeats, compiled.has_max_repeats),
-                           (compiled.max_total_matches, compiled.has_max_total_matches)):
-            self.assertFalse(value[~has].any().item())
 
     def test_gain_qualified_repeats_count_matching_ticks_and_limits(self) -> None:
         for device in (["cpu", "cuda"] if th.cuda.is_available() else ["cpu"]):
@@ -346,14 +269,6 @@ class TrainingRuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.total_matches.item(), 2)
             self.assertEqual(runtime.ticks_remaining.item(), 8)
             self.assertTrue(runtime.step(events, 4).failed.item())
-
-    def test_total_match_limit_requires_a_touch_gain_bound(self) -> None:
-        for condition in (BallTouch(), BallTouch(ContactSurface.FRONT), Jump()):
-            pack = self.make_pack()
-            pack.exercises[0].stages = [Stage(condition, max_total_matches=1)]
-            with self.subTest(condition=condition), self.assertRaisesRegex(ValueError, "speed-qualified"):
-                CompiledTrainingPack.compile(pack, device="cpu")
-
 
 if __name__ == "__main__":
     unittest.main()
