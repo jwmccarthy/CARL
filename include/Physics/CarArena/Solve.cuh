@@ -204,7 +204,7 @@ CARL_D CARL_FI void resolveSplitRow(
     body.turnVel = body.turnVel + row.angular * impulse;
 }
 
-CARL_D __noinline__ void solveCarManifold(
+CARL_D CARL_FI void solveCarManifold(
     SolverBody& body,
     ManifoldPoint* points,
     int count)

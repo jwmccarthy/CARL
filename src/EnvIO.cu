@@ -77,6 +77,55 @@ struct CarInput
 
 }
 
+// Rows are staged in shared memory so the block's global writes coalesce
+struct StagedRow
+{
+    float* base;
+    int stride;
+
+    CARL_D CARL_FI float& operator[](int i) const { return base[i * stride]; }
+};
+
+inline int stagedRowsPerBlock(int dim)
+{
+    const int rows = 12288 / dim - 1;
+    if (rows < 1) throw std::runtime_error("CARL: packed row too large to stage");
+    return rows < 32 ? rows : 32;
+}
+
+inline size_t stagedBytes(int rows, int dim)
+{
+    return (size_t)(rows + 1) * dim * sizeof(float);
+}
+
+CARL_D CARL_FI StagedRow stagedRow(float* stage)
+{
+    return { stage + threadIdx.x, (int)blockDim.x + 1 };
+}
+
+CARL_D CARL_FI void flushStagedRows(
+    const float* __restrict__ stage,
+    float* __restrict__ out,
+    int rowStart,
+    int rowCount,
+    int dim,
+    const bool* __restrict__ mask,
+    int rowsPerSim)
+{
+    __syncthreads();
+
+    const int stride = blockDim.x + 1;
+    float* rows = out + (size_t)rowStart * dim;
+
+    for (int k = threadIdx.x; k < rowCount * dim; k += blockDim.x)
+    {
+        const int row = k / dim;
+        if (mask && !mask[(rowStart + row) / rowsPerSim]) continue;
+
+        rows[k] = stage[(k - row * dim) * stride + row];
+    }
+}
+
 __global__ void packObsKernel(
     GameState* __restrict__ state,
     float* __restrict__ obs,
@@ -85,30 +134,35 @@ __global__ void packObsKernel(
     bool normalize,
     bool previousControls)
 {
-    const int nCars = state->nCars;
-    const int agentIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (agentIdx >= state->nTotalCars)
-    {
-        return;
-    }
+    extern __shared__ float stage[];
 
-    const int simIdx = agentIdx / nCars;
-    if (mask && !mask[simIdx])
-    {
-        return;
-    }
-    const int observerIdx = agentIdx % nCars;
+    const int nCars = state->nCars;
+    const int nAgents = state->nTotalCars;
+    const int rowStart = blockIdx.x * blockDim.x;
+    const int agentIdx = rowStart + threadIdx.x;
     const int obsDim = observationDim(nCars, previousControls);
 
-    packObservations(
-        state, simIdx, observerIdx,
-        nCars, invertOrange,
-        obs + agentIdx * obsDim, previousControls);
-        
-    if (normalize)
+    if (agentIdx < nAgents)
     {
-        normalizeObservations(obs + agentIdx * obsDim, nCars);
+        const int simIdx = agentIdx / nCars;
+
+        if (!mask || mask[simIdx])
+        {
+            const StagedRow row = stagedRow(stage);
+
+            packObservations(
+                state, simIdx, agentIdx % nCars,
+                nCars, invertOrange, row, previousControls);
+
+            if (normalize)
+            {
+                normalizeObservations(row, nCars);
+            }
+        }
     }
+
+    const int rowCount = min((int)blockDim.x, nAgents - rowStart);
+    flushStagedRows(stage, obs, rowStart, rowCount, obsDim, mask, nCars);
 }
 
 __global__ void packStateKernel(
@@ -119,12 +173,19 @@ __global__ void packStateKernel(
     int touchWindow,
     const bool* __restrict__ resetMask)
 {
-    const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (simIdx >= nSim) return;
-    if (resetMask && !resetMask[simIdx]) return;
+    extern __shared__ float stage[];
 
+    const int rowStart = blockIdx.x * blockDim.x;
+    const int simIdx = rowStart + threadIdx.x;
     const int stateDim = packedStateDim(nCars);
-    packState(state, simIdx, nCars, touchWindow, output + simIdx * stateDim);
+
+    if (simIdx < nSim && (!resetMask || resetMask[simIdx]))
+    {
+        packState(state, simIdx, nCars, touchWindow, stagedRow(stage));
+    }
+
+    const int rowCount = min((int)blockDim.x, nSim - rowStart);
+    flushStagedRows(stage, output, rowStart, rowCount, stateDim, resetMask, 1);
 }
 
 __global__ void packRewardsDonesKernel(
@@ -472,6 +533,18 @@ EnvIO::EnvIO(
         .setGridFromThreads(nSim * nCars)
         .setStream(stream);
 
+    const int obsRows = stagedRowsPerBlock(obsDim);
+    packObsConfig.setBlockDim(obsRows)
+        .setGridFromThreads(nSim * nCars)
+        .setSharedBytes(stagedBytes(obsRows, obsDim))
+        .setStream(stream);
+
+    const int stateRows = stagedRowsPerBlock(stateDim);
+    packStateConfig.setBlockDim(stateRows)
+        .setGridFromThreads(nSim)
+        .setSharedBytes(stagedBytes(stateRows, stateDim))
+        .setStream(stream);
+
 }
 
 EnvIO::~EnvIO()
@@ -494,34 +567,28 @@ EnvIO::~EnvIO()
 
 void EnvIO::packState(GameState* d_gameState, const bool* resetMask)
 {
-    packStateKernel<<<perSimConfig.gridDim,
-        perSimConfig.blockDim, 0, stream>>>(
+    packStateConfig.launch(packStateKernel,
         d_gameState, d_state, nSim, nCars, 1, resetMask);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void EnvIO::packTransitionState(GameState* d_gameState, int touchWindow)
 {
-    packStateKernel<<<perSimConfig.gridDim,
-        perSimConfig.blockDim, 0, stream>>>(
-        d_gameState, d_transitionState, nSim, nCars, touchWindow, nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    packStateConfig.launch(packStateKernel,
+        d_gameState, d_transitionState, nSim, nCars, touchWindow,
+        (const bool*)nullptr);
 }
 
 void EnvIO::packObs(GameState* d_state, const bool* resetMask)
 {
-    packObsKernel<<<perAgentConfig.gridDim,
-        perAgentConfig.blockDim, 0, stream>>>(
+    packObsConfig.launch(packObsKernel,
         d_state, d_obs, resetMask, invertOrange, normalize, previousControls);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void EnvIO::packTransitionObs(GameState* d_state)
 {
-    packObsKernel<<<perAgentConfig.gridDim,
-        perAgentConfig.blockDim, 0, stream>>>(
-        d_state, d_transitionObs, nullptr, invertOrange, normalize, previousControls);
-    CUDA_CHECK(cudaGetLastError());
+    packObsConfig.launch(packObsKernel,
+        d_state, d_transitionObs, (const bool*)nullptr,
+        invertOrange, normalize, previousControls);
 }
 
 void EnvIO::packRewardsDones(GameState* d_state)

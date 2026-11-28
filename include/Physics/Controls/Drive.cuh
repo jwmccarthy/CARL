@@ -6,7 +6,7 @@
 CARL_D CARL_FI float effectiveThrottle(const ControlCtx& ctx)
 {
     const CarControls& c = ctx.input();
-    const CarInternalState& s = ctx.state->cars.internal[ctx.carIdx];
+    const CarInternalState& s = ctx.internal();
 
     return c.boost && s.boost > 0.f ? 1.f : c.throttle;
 }

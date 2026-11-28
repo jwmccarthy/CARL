@@ -55,4 +55,6 @@ CARL_D CARL_FI void processCarControls(
     updateJump(ctx);
     updateAutoFlip(ctx);
     updateDodge(ctx);
+
+    state->cars.internal[carIdx] = ctx.s;
 }

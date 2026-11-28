@@ -25,4 +25,10 @@ CARL_D CARL_FI void carArenaBroadPhase(
     space->bp.numTris[carIdx] = arena->numTrisInCell(cellIdx);
     space->ctHit.carHitStart[carIdx] = pairBase;
     space->ctHit.carHitCount[carIdx] = 0;
+
+    #pragma unroll
+    for (int wheel = 0; wheel < NUM_WHEELS; wheel++)
+    {
+        space->susp.arenaHitKey[carIdx * NUM_WHEELS + wheel] = ~0ull;
+    }
 }

@@ -156,6 +156,24 @@ __global__ void carArenaClipKernel(
     }
 }
 
+__global__ void carSuspensionTriKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena)
+{
+    const int startIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int numPairs = __ldg(&space->bp.triPrefix[state->nTotalCars]);
+
+    for (int i = startIdx; i < numPairs; i += stride)
+    {
+        const int2 found =
+            binarySearchWithValue(space->bp.triPrefix, state->nTotalCars, i);
+
+        testArenaWheelPair(state, space, arena, found.x, i - found.y);
+    }
+}
+
 __global__ void carSuspensionRaycastKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
@@ -164,7 +182,7 @@ __global__ void carSuspensionRaycastKernel(
     const int carIdx = blockIdx.x * blockDim.x + threadIdx.x;
     if (carIdx >= state->nTotalCars) return;
 
-    raycastCarSuspension(state, space, arena, carIdx);
+    finishCarSuspensionRaycast(state, space, arena, carIdx);
 }
 
 __global__ void carArenaSolveKernel(

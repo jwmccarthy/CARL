@@ -274,7 +274,7 @@ CARL_D CARL_FI void solveBallCarPair(
     }
 }
 
-CARL_D __noinline__ void solveBallCarForSim(
+CARL_D CARL_FI void solveBallCarForSim(
     GameState* state,
     int simIdx,
     const Vec3& preSolveBallVel,

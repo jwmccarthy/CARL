@@ -73,6 +73,9 @@ private:
     KernelConfig perSimConfig;
     KernelConfig perAgentConfig;
 
+    KernelConfig packObsConfig;
+    KernelConfig packStateConfig;
+
 public:
     EventState events;
 

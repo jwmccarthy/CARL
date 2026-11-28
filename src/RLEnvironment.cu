@@ -105,6 +105,9 @@ void RLEnvironment::stepBroadSusp()
 
     carTriCandPrefix.scanOnStream(stream);
 
+    carTriPairKernelConfig.launch(
+        carSuspensionTriKernel, d_state, d_space, d_arena);
+
     threadPerCarKernelConfig.launch(
         carSuspensionRaycastKernel, d_state, d_space, d_arena);
 }

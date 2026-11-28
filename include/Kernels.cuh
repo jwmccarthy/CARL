@@ -48,6 +48,11 @@ __global__ void carArenaBroadPhaseKernel(
     Workspace* __restrict__ space,
     ArenaMesh* __restrict__ arena);
 
+__global__ void carSuspensionTriKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena);
+
 __global__ void carSuspensionRaycastKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,

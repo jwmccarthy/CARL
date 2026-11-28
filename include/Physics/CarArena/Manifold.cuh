@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cfloat>
+#include <climits>
 
 #include "../../DataUtils.cuh"
 #include "../../RLConstants.cuh"
@@ -207,14 +208,17 @@ CARL_D CARL_FI void insertBestContact(
     const int pairCount = carHitPairCount(space, carIdx);
 
     int bestPair = -1;
+    int bestTri = INT_MAX;
     Contact best{};
     float bestDist = FLT_MAX;
 
+    // Pair order is nondeterministic, so ties go to the lowest triangle
     for (int pairOffset = 0; pairOffset < pairCount; pairOffset++)
     {
         const int pairIdx = pairBase + pairOffset;
         const int contactBase = pairIdx * MAX_PAIR_CONTACTS;
         const int contactCount = __ldg(&space->ctNrw.conPairCount[pairIdx]);
+        const int triIdx = __ldg(&space->ctNrw.triIdx[pairIdx]);
 
         for (int contactOffset = 0; contactOffset < contactCount; contactOffset++)
         {
@@ -228,11 +232,12 @@ CARL_D CARL_FI void insertBestContact(
 
             const float dist = -contact.depth;
 
-            if (dist < bestDist)
+            if (dist < bestDist || (dist == bestDist && triIdx < bestTri))
             {
                 bestDist = dist;
                 best = contact;
                 bestPair = pairIdx;
+                bestTri = triIdx;
             }
         }
     }
@@ -263,7 +268,7 @@ CARL_D CARL_FI void writeLocalManifold(
     }
 }
 
-CARL_D __noinline__ int buildLocalManifold(
+CARL_D CARL_FI int buildLocalManifold(
     ManifoldPoint* points,
     Workspace* __restrict__ space,
     ArenaMesh* __restrict__ arena,

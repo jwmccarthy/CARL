@@ -23,9 +23,16 @@ struct ControlCtx
 
     EventBuffer events;
 
+    CarInternalState s;
+
     CARL_D CARL_FI CarInternalState& internal()
     {
-        return state->cars.internal[carIdx];
+        return s;
+    }
+
+    CARL_D CARL_FI const CarInternalState& internal() const
+    {
+        return s;
     }
 
     CARL_D CARL_FI const CarControls& input() const
@@ -76,6 +83,8 @@ CARL_D CARL_FI ControlCtx makeControlCtx(
     // Three suspension contacts count as fully grounded.
     ctx.wheelConCount = countWheelContacts(ctx);
     ctx.onGround = ctx.wheelConCount >= 3;
+
+    ctx.s = state->cars.internal[carIdx];
 
     CarInternalState& s = ctx.internal();
     const CarControls& c = ctx.input();

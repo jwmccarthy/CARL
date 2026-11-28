@@ -11,11 +11,12 @@ CARL_D CARL_FI Vec3 observationVector(Vec3 value, bool invert)
     return invert ? Vec3{ -value.x, -value.y, value.z } : value;
 }
 
+template <typename Out>
 CARL_D CARL_FI void packObservedCar(
     GameState* __restrict__ state,
     int carIdx,
     bool invert,
-    float* __restrict__ obs,
+    Out obs,
     int& o)
 {
     const Vec3 pos = observationVector(
@@ -61,13 +62,14 @@ CARL_D CARL_FI void packObservedCar(
     obs[o++] = (float)internal.isBoosting;
 }
 
+template <typename Out>
 CARL_D CARL_FI void packRelativeCar(
     GameState* __restrict__ state,
     int carIdx,
     Vec3 egoPos,
     Vec3 egoVel,
     bool invert,
-    float* __restrict__ obs,
+    Out obs,
     int& o)
 {
     const Vec3 relativePos = observationVector(
@@ -94,13 +96,14 @@ CARL_D CARL_FI int observedBoostPadIndex(int padIdx, bool invert)
 }
 
 // Serialize an observer-specific view: ball, self, teammates, then opponents.
+template <typename Out>
 CARL_D CARL_FI void packObservations(
     GameState* __restrict__ state,
     int simIdx,
     int observerIdx,
     int nCars,
     bool invertOrange,
-    float* __restrict__ obs,
+    Out obs,
     bool previousControls = false)
 {
     const int  carBase          = simIdx * nCars;
@@ -237,7 +240,8 @@ CARL_D CARL_FI void packObservations(
     }
 }
 
-CARL_D CARL_FI void normalizeObservations(float* obs, int nCars)
+template <typename Out>
+CARL_D CARL_FI void normalizeObservations(Out obs, int nCars)
 {
     constexpr float arenaDiagonal = 14692.54f;
 
@@ -317,12 +321,13 @@ CARL_D CARL_FI void normalizeObservations(float* obs, int nCars)
 }
 
 // Serialize canonical world state once per simulation for reward computation.
+template <typename Out>
 CARL_D CARL_FI void packState(
     GameState* __restrict__ state,
     int simIdx,
     int nCars,
     int touchWindow,
-    float* __restrict__ output)
+    Out output)
 {
     int o = 0;
 
