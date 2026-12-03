@@ -36,6 +36,12 @@ env.close()
 
 Each car is an actor. Cars are grouped by simulation.
 
+Pass `boost_pad_timers=True` to expose respawn times in the 34 pad availability
+slots of each player's observation. A ready pad reads as 1. An unavailable pad
+reads as its negative remaining seconds. The default uses 0 for an unavailable
+pad. The ordering, distances, and observation width are identical for both modes.
+The `boost_pad_active` accessor returns availability in either mode.
+
 ## Custom rewards
 
 Reward functions return a tensor of shape `[n_sim, n_cars]`:

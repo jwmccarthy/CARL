@@ -214,6 +214,32 @@ class ResetTests(unittest.TestCase):
     def assert_equal(self, actual, expected):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_boost_pad_timer_pickup_countdown_and_reset(self):
+        for timers in (False, True):
+            with self.subTest(timers=timers):
+                env = CARLTorchVectorEnv(2, 1, 1, frameskip=1, normalize=True,
+                                         boost_pad_timers=timers, discrete_actions=True, synchronize=True)
+                self.addCleanup(env.close)
+                env.reset()
+                values = reset_inputs(2, 2, match=False, internal=False)
+                pads = list(carl.BOOST_PAD_POSITIONS)
+                lanes = torch.arange(2, device=env.device)
+                for lane, pad in enumerate((0, 6)):
+                    values["car_position"][lane, 0, :2] = torch.tensor(pads[pad][:2], device=env.device)
+                sequential_reset(env._env, values, lanes)
+                actions = torch.zeros(env.action_space.shape, dtype=torch.int32, device=env.device)
+                for step in range(3):
+                    obs, *_ = env.step(actions)
+                    for lane, pad, duration in ((0, 0, 10), (1, 6, 4)):
+                        x, y, z = pads[pad]
+                        orange_pad = pads.index((-x, -y, z))
+                        for seat, idx in enumerate((pad, orange_pad)):
+                            row = lane * 2 + seat
+                            self.assertFalse(obs.boost_pad_active[row, idx].item())
+                            expected = -duration + step / 120.0 if timers else 0.0
+                            self.assertAlmostEqual(obs[row, 51 + idx].item(), expected, places=4)
+                self.assertTrue(env.reset().boost_pad_active.all().item())
+
     def test_combined_reset_matches_setters_and_continuation(self):
         cases = product((1, 2, 3), ([], [2, 0], None), (False, True))
 

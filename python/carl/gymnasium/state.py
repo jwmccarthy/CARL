@@ -236,7 +236,7 @@ class CARLObservation(_CARLTensor):
     @property
     def boost_pad_active(self) -> th.Tensor:
         end = self.car_end + carl.NUM_BOOST_PADS
-        return self[..., self.car_end:end].bool()
+        return self[..., self.car_end:end] > 0
 
     @property
     def boost_pad_distance(self) -> th.Tensor:

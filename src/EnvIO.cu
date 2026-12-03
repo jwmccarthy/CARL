@@ -132,7 +132,8 @@ __global__ void packObsKernel(
     const bool* __restrict__ mask,
     bool invertOrange,
     bool normalize,
-    bool previousControls)
+    bool previousControls,
+    bool boostPadTimers)
 {
     extern __shared__ float stage[];
 
@@ -152,7 +153,7 @@ __global__ void packObsKernel(
 
             packObservations(
                 state, simIdx, agentIdx % nCars,
-                nCars, invertOrange, row, previousControls);
+                nCars, invertOrange, row, previousControls, boostPadTimers);
 
             if (normalize)
             {
@@ -486,7 +487,8 @@ EnvIO::EnvIO(
     bool previousControls,
     int frameskip,
     bool captureBallTouches,
-    bool captureEvents)
+    bool captureEvents,
+    bool boostPadTimers)
     : nSim(nSim)
     , nCars(nCars)
     , obsDim(observationDim(nCars, previousControls))
@@ -495,6 +497,7 @@ EnvIO::EnvIO(
     , invertOrange(invertOrange)
     , normalize(normalize)
     , previousControls(previousControls)
+    , boostPadTimers(boostPadTimers)
     , stream(stream)
     , events(nSim, nCars, frameskip, stream, captureEvents, captureBallTouches)
 {
@@ -581,14 +584,14 @@ void EnvIO::packTransitionState(GameState* d_gameState, int touchWindow)
 void EnvIO::packObs(GameState* d_state, const bool* resetMask)
 {
     packObsConfig.launch(packObsKernel,
-        d_state, d_obs, resetMask, invertOrange, normalize, previousControls);
+        d_state, d_obs, resetMask, invertOrange, normalize, previousControls, boostPadTimers);
 }
 
 void EnvIO::packTransitionObs(GameState* d_state)
 {
     packObsConfig.launch(packObsKernel,
         d_state, d_transitionObs, (const bool*)nullptr,
-        invertOrange, normalize, previousControls);
+        invertOrange, normalize, previousControls, boostPadTimers);
 }
 
 void EnvIO::packRewardsDones(GameState* d_state)

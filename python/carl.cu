@@ -322,10 +322,11 @@ public:
         bool normalize,
         bool previousControls,
         bool captureBallTouches,
-        bool captureEvents)
+        bool captureEvents,
+        bool boostPadTimers)
         : env(nSim, nBlue, nOrange, seed)
         , io(nSim, env.getNCars(), env.getStream(), invertOrange, normalize,
-             previousControls, frameskip, captureBallTouches, captureEvents)
+             previousControls, frameskip, captureBallTouches, captureEvents, boostPadTimers)
         , frameskip(frameskip)
     {
         if (frameskip < 1)
@@ -1042,7 +1043,7 @@ PYBIND11_MODULE(_carl, m)
         });
 
     py::class_<EnvWrapper>(m, "Env")
-        .def(py::init<int, int, int, int, int, bool, bool, bool, bool, bool>(),
+        .def(py::init<int, int, int, int, int, bool, bool, bool, bool, bool, bool>(),
              py::arg("n_sim"), py::arg("n_blue"),
              py::arg("n_orange"), py::arg("seed"),
              py::arg("frameskip") = 1,
@@ -1050,7 +1051,8 @@ PYBIND11_MODULE(_carl, m)
              py::arg("normalize") = false,
              py::arg("previous_controls") = false,
              py::arg("capture_ball_touches") = false,
-             py::arg("capture_events") = false)
+             py::arg("capture_events") = false,
+             py::arg("boost_pad_timers") = false)
         .def_property_readonly("events", &EnvWrapper::getEvents,
              py::return_value_policy::reference_internal)
 
