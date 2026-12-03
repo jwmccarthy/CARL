@@ -36,11 +36,9 @@ env.close()
 
 Each car is an actor. Cars are grouped by simulation.
 
-Pass `boost_pad_timers=True` to expose respawn times in the 34 pad availability
-slots of each player's observation. A ready pad reads as 1. An unavailable pad
-reads as its negative remaining seconds. The default uses 0 for an unavailable
-pad. The ordering, distances, and observation width are identical for both modes.
-The `boost_pad_active` accessor returns availability in either mode.
+Boost pad availability is 1 for active pads and 0 for inactive pads. With
+`boost_pad_timers=True`, a pad with 4 seconds until respawn reports -4.
+`observation.boost_pad_active` returns a boolean mask in either mode.
 
 ## Custom rewards
 

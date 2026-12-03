@@ -326,7 +326,8 @@ public:
         bool boostPadTimers)
         : env(nSim, nBlue, nOrange, seed)
         , io(nSim, env.getNCars(), env.getStream(), invertOrange, normalize,
-             previousControls, frameskip, captureBallTouches, captureEvents, boostPadTimers)
+             previousControls, frameskip, captureBallTouches, captureEvents,
+             boostPadTimers)
         , frameskip(frameskip)
     {
         if (frameskip < 1)

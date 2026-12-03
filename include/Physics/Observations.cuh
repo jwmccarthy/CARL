@@ -159,9 +159,8 @@ CARL_D CARL_FI void packObservations(
     for (int p = 0; p < NUM_BOOST_PADS; p++)
     {
         const int padIdx = observedBoostPadIndex(p, invert);
-        const float remaining = state->boostPadCooldowns[simIdx * NUM_BOOST_PADS + padIdx];
-        // Preserve availability exactly, even one physics tick before respawn.
-        obs[o++] = remaining <= 0.f ? 1.f : (boostPadTimers ? -remaining : 0.f);
+        const float cooldown = state->boostPadCooldowns[simIdx * NUM_BOOST_PADS + padIdx];
+        obs[o++] = cooldown <= 0.f ? 1.f : (boostPadTimers ? -cooldown : 0.f);
     }
 
     for (int p = 0; p < NUM_BOOST_PADS; p++)

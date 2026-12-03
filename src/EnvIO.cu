@@ -584,7 +584,8 @@ void EnvIO::packTransitionState(GameState* d_gameState, int touchWindow)
 void EnvIO::packObs(GameState* d_state, const bool* resetMask)
 {
     packObsConfig.launch(packObsKernel,
-        d_state, d_obs, resetMask, invertOrange, normalize, previousControls, boostPadTimers);
+        d_state, d_obs, resetMask,
+        invertOrange, normalize, previousControls, boostPadTimers);
 }
 
 void EnvIO::packTransitionObs(GameState* d_state)
