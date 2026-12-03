@@ -104,7 +104,8 @@ CARL_D CARL_FI void packObservations(
     int nCars,
     bool invertOrange,
     Out obs,
-    bool previousControls = false)
+    bool previousControls = false,
+    bool boostPadTimers = false)
 {
     const int  carBase          = simIdx * nCars;
     const bool observerIsOrange = observerIdx >= state->nBlue;
@@ -158,8 +159,8 @@ CARL_D CARL_FI void packObservations(
     for (int p = 0; p < NUM_BOOST_PADS; p++)
     {
         const int padIdx = observedBoostPadIndex(p, invert);
-        obs[o++] = state->boostPadCooldowns[
-            simIdx * NUM_BOOST_PADS + padIdx] <= 0.f;
+        const float cooldown = state->boostPadCooldowns[simIdx * NUM_BOOST_PADS + padIdx];
+        obs[o++] = cooldown <= 0.f ? 1.f : (boostPadTimers ? -cooldown : 0.f);
     }
 
     for (int p = 0; p < NUM_BOOST_PADS; p++)

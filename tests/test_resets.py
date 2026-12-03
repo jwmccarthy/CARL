@@ -214,6 +214,30 @@ class ResetTests(unittest.TestCase):
     def assert_equal(self, actual, expected):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_boost_pad_timer_pickup_countdown_and_reset(self):
+        for timers in (False, True):
+            with self.subTest(timers=timers):
+                env = self.make_env(normalize=True, boost_pad_timers=timers)
+                env._env.no_touch_timeout_ticks = 2
+                env.reset()
+                values = reset_inputs(2, 2, match=False, internal=False)
+                pads = torch.tensor(carl.BOOST_PAD_POSITIONS, device=env.device)
+                values["car_position"][:, 0, :2] = pads[[0, 6], :2]
+                env._env.apply_reset_state(**values)
+
+                actions = zeros(*env.action_space.shape)
+                obs, *_ = env.step(actions)
+                reset_obs, *_, info = env.step(actions)
+                for tick, view in enumerate((obs, info["final_obs"])):
+                    expected = torch.ones(env.n_envs, carl.NUM_BOOST_PADS, device=env.device)
+                    # Blue and orange see each pickup at opposite pad indices.
+                    expected[[0, 1], [0, 1]] = tick * carl.PHYS_DT - 10 if timers else 0
+                    expected[[2, 3], [6, 33]] = tick * carl.PHYS_DT - 4 if timers else 0
+                    start = view.car_end
+                    torch.testing.assert_close(view[:, start:start + carl.NUM_BOOST_PADS], expected)
+                    self.assert_equal(view.boost_pad_active, expected > 0)
+                self.assertTrue(reset_obs.boost_pad_active.all().item())
+
     def test_combined_reset_matches_setters_and_continuation(self):
         cases = product((1, 2, 3), ([], [2, 0], None), (False, True))
 
