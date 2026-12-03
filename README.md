@@ -36,10 +36,6 @@ env.close()
 
 Each car is an actor. Cars are grouped by simulation.
 
-Boost pad availability is 1 for active pads and 0 for inactive pads. With
-`boost_pad_timers=True`, a pad with 4 seconds until respawn reports -4.
-`observation.boost_pad_active` returns a boolean mask in either mode.
-
 ## Custom rewards
 
 Reward functions return a tensor of shape `[n_sim, n_cars]`:
