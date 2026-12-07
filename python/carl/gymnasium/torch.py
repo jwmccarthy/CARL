@@ -112,6 +112,7 @@ class CARLTorchVectorEnv(VectorEnv):
         invert_orange:            bool = True,
         normalize:                bool = False,
         previous_controls:        bool = False,
+        boost_pad_timers:         bool = False,
         copy_outputs:             bool = True,
         synchronize:              bool = False,
         reward_funcs:             Iterable[RewardFunction] | None = None,
@@ -171,6 +172,7 @@ class CARLTorchVectorEnv(VectorEnv):
             previous_controls=previous_controls,
             capture_ball_touches=capture_ball_touches,
             capture_events=capture_events,
+            boost_pad_timers=boost_pad_timers,
         )
         self._stream = th.cuda.ExternalStream(self._env.stream, device=self.device)
         self._env.max_ticks = max_ticks

@@ -68,6 +68,7 @@ private:
     bool invertOrange;
     bool normalize;
     bool previousControls;
+    bool boostPadTimers;
 
     cudaStream_t stream;
     KernelConfig perSimConfig;
@@ -88,7 +89,8 @@ public:
         bool previousControls = false,
         int frameskip = 1,
         bool captureBallTouches = false,
-        bool captureEvents = false);
+        bool captureEvents = false,
+        bool boostPadTimers = false);
     ~EnvIO();
 
     // Pack state into observation buffer
