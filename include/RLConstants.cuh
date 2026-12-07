@@ -39,6 +39,7 @@ constexpr float CAR_RESPAWN_Z = 36.f;
 // --- Ball dimensions ---
 
 constexpr float BALL_REST_Z = 93.15f;
+constexpr float BALL_KICKOFF_Z = 92.75f;
 constexpr float BALL_COLLISION_RADIUS = 91.25f;
 
 // --- Spawn locations ---

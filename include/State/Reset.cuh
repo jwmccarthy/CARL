@@ -7,7 +7,7 @@
 
 CARL_D CARL_FI void resetBall(BallState* __restrict__ ball, int simIdx)
 {
-    ball->pos[simIdx] = { 0.f, 0.f, BALL_REST_Z };
+    ball->pos[simIdx] = { 0.f, 0.f, BALL_KICKOFF_Z };
     ball->vel[simIdx] = Vec3::zero();
     ball->ang[simIdx] = Vec3::zero();
     ball->integrationValid[simIdx] = 0;

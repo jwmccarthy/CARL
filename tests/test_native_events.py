@@ -97,6 +97,35 @@ class NativeEventTests(unittest.TestCase):
         self.assertFalse(self.tensor(self.env.events.get_car_flags).any().item())
         self.assertFalse(self.tensor(self.env.events.get_ball_flags).any().item())
 
+    def test_kickoff_ball_sleeps_at_replay_height_until_first_touch(self) -> None:
+        self.env.reset()
+        before = self.tensor(self.env.get_obs)[..., :9].clone()
+        th.testing.assert_close(before[..., 2], th.full_like(before[..., 2], 92.75))
+        self.assertEqual(_carl.BALL_KICKOFF_Z, 92.75)
+
+        # No drift, gravity wake-up, or spurious touch during the first second.
+        for _ in range(15):
+            self.assertFalse((self.step() & _carl.EVENT_BALL_TOUCH).any().item())
+        th.testing.assert_close(self.tensor(self.env.get_obs)[..., :9], before,
+                                rtol=0, atol=1e-5)
+
+        self.set_car((-300, 0, 17), (1000, 0, 0))
+        touched = th.zeros((2, 1), device="cuda", dtype=th.bool)
+        for _ in range(12):
+            touched |= (self.step() & _carl.EVENT_BALL_TOUCH) != 0
+            if touched.all().item():
+                break
+
+        self.assertTrue(touched.all().item())
+        ball = self.tensor(self.env.get_obs)[..., :9]
+        self.assertTrue(th.isfinite(ball).all().item())
+        self.assertTrue((ball[..., 3] > 100).all().item())
+        self.assertTrue((ball[..., 2] > 90).all().item())
+
+        self.env.reset()
+        th.testing.assert_close(self.tensor(self.env.get_obs)[..., :9], before,
+                                rtol=0, atol=0)
+
     def test_surface_departure_is_accumulated_for_the_window(self) -> None:
         self.env.frameskip = 32
         self.step()
