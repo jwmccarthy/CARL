@@ -985,6 +985,7 @@ PYBIND11_MODULE(_carl, m)
     m.attr("CAR_MAX_ANG_SPEED") = CAR_MAX_ANG_SPEED;
     m.attr("CAR_REST_Z") = CAR_REST_Z;
     m.attr("BALL_REST_Z") = BALL_REST_Z;
+    m.attr("BALL_KICKOFF_Z") = BALL_KICKOFF_Z;
     m.attr("ARENA_MIN") = py::make_tuple(ARENA_MIN.x, ARENA_MIN.y, ARENA_MIN.z);
     m.attr("ARENA_MAX") = py::make_tuple(ARENA_MAX.x, ARENA_MAX.y, ARENA_MAX.z);
     m.attr("SOCCAR_SIDE_WALL") = SOCCAR_SIDE_WALL;

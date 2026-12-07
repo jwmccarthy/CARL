@@ -36,6 +36,10 @@ env.close()
 
 Each car is an actor. Cars are grouped by simulation.
 
+Kickoff resets place the sleeping ball at `BALL_KICKOFF_Z` (92.75 game units),
+matching replay kickoff states. `BALL_REST_Z` (93.15) describes the
+collision-margin resting height used for surface placement.
+
 ## Custom rewards
 
 Reward functions return a tensor of shape `[n_sim, n_cars]`:
