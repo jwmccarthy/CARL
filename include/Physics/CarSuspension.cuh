@@ -35,7 +35,7 @@ struct SuspensionWheelContribution
     Vec3 directAng;
     Vec3 deltaVel;
     Vec3 contactNorm;
-    bool hasContact;
+    int source = WHEEL_SOURCE_NONE;
 };
 
 struct SuspFrame
@@ -57,10 +57,12 @@ struct SuspContactSummary
 {
     Vec3 normalSum;
     int count;
+    bool hasArenaWheel;
 };
 
 CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
     const SolverBody& body,
+    const GameState* state,
     CarSuspension& susp,
     const SuspFrame& frame,
     int wheel)
@@ -71,6 +73,7 @@ CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
     const float dist = __ldg(&susp.rayDist[wheelIdx]);
     if (dist > suspRayLength(wheel)) return contribution;
 
+    contribution.source = __ldg(&state->cars.wheelSource[wheelIdx]);
     const float radius = suspRadius(wheel);
     const float restLen = suspRestLength(wheel);
     const float suspLen = fminf(
@@ -95,7 +98,7 @@ CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
                     * clipped * suspForceScale(wheel);
     if (suspForce <= 0.f) suspForce = 0.f;
 
-    // Spring impulse plus Bullet's extra wheel-penetration pushback
+    // All hits get suspension; only static geometry gets Bullet's extra pushback.
     float suspImpulse = 0.f;
 
     if (suspForce != 0.f)
@@ -105,7 +108,7 @@ CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
         const float pushbackThreshold = restLen + radius 
                                       - SUSPENSION_SUBTRACTION;
 
-        if (dist < pushbackThreshold)
+        if (contribution.source == WHEEL_SOURCE_ARENA && dist < pushbackThreshold)
         {
             const float penetration = pushbackThreshold - dist;
             const Vec3 torqueAxis = fullRelPos.cross(normal);
@@ -147,7 +150,6 @@ CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
     const float axleLenSq = axleDir.lenSq();
 
     contribution.contactNorm = normal;
-    contribution.hasContact = true;
     if (axleLenSq <= 1e-10f) return contribution;
 
     axleDir = axleDir * rsqrtf(axleLenSq);
@@ -190,17 +192,33 @@ CARL_D CARL_FI SuspensionWheelContribution computeSuspWheel(
 
     const Vec3 torqueAxis = fullRelPos.cross(axleDir);
     const Vec3 angularLateral = applyInvInertiaWorld(body, torqueAxis);
-    const float jacobian = CAR_INV_MASS 
-                         + axleDir.dot(angularLateral.cross(fullRelPos));
+    float jacobian = CAR_INV_MASS
+                   + axleDir.dot(angularLateral.cross(fullRelPos));
+    Vec3 lateralSlip = pointVel;
+    Vec3 rollingSlip = pointVel;
+    if (contribution.source == WHEEL_SOURCE_BALL)
+    {
+        const int ballIdx = frame.carIdx / state->nCars;
+        const Vec3 ballPos = Vec3::ldg(state->ball.pos[ballIdx]);
+        const Vec3 ballOffset = body.pos + fullRelPos - ballPos;
+        const Vec3 ballVel = Vec3::ldg(state->ball.vel[ballIdx]);
+        const Vec3 ballAng = Vec3::ldg(state->ball.ang[ballIdx]);
+
+        lateralSlip = pointVel - (ballVel + ballAng.cross(ballOffset));
+        jacobian += BALL_INV_MASS
+                  + BALL_INV_INERTIA * ballOffset.cross(axleDir).lenSq();
+        // RocketSim uses the chassis-relative offset for both rolling velocities.
+        rollingSlip = pointVel - (ballVel + ballAng.cross(fullRelPos));
+    }
     const float latJacInv = 1.f / fmaxf(jacobian, 1e-8f);
-    const float lateralVel = axleDir.dot(pointVel);
+    const float lateralVel = axleDir.dot(lateralSlip);
 
     // Bullet removes only a fraction of lateral slip per tick
     constexpr float CONTACT_DAMPING = 0.2f;
     const float sideImpulse =
         -CONTACT_DAMPING * lateralVel * latJacInv;
 
-    const float longitudinalVel = forwardDir.dot(pointVel);
+    const float longitudinalVel = forwardDir.dot(rollingSlip);
 
     // Rolling-friction calibration scale.
     constexpr float ROLLING_FRICTION_SCALE_MAGIC = 113.73963f;
@@ -237,22 +255,24 @@ CARL_D CARL_FI void applySuspAggregate(
     Vec3 upwardsDir;
     bool applyAutoroll = false;
 
-    // Apply sticky force whenever any suspension ray has contact.
     if (contacts.count > 0)
     {
         upwardsDir = contacts.normalSum
             * rsqrtf(contacts.normalSum.lenSq() + 1e-16f);
 
-        const float forwardSpeed = fabsf(frame.vel.dot(frame.forward));
-        const bool fullStick =
-            throttle != 0.f || forwardSpeed > CAR_STOPPING_VEL;
+        // Ball and car hits contribute to the normal, but only an arena
+        // wheel contact enables adhesion (including on walls and ceilings).
+        if (contacts.hasArenaWheel)
+        {
+            const float forwardSpeed = fabsf(frame.vel.dot(frame.forward));
+            const bool fullStick =
+                throttle != 0.f || forwardSpeed > CAR_STOPPING_VEL;
+            float stickyScale = 0.5f;
+            if (fullStick) stickyScale += 1.f - fabsf(upwardsDir.z);
 
-        // Apply the base sticky force for the four-wheel Octane.
-        float stickyScale = 0.5f;
-        if (fullStick) stickyScale += 1.f - fabsf(upwardsDir.z);
-
-        body.extVel = body.extVel
-            + upwardsDir * (stickyScale * WORLD_GRAVITY.z * PHYS_DT);
+            body.extVel = body.extVel
+                + upwardsDir * (stickyScale * WORLD_GRAVITY.z * PHYS_DT);
+        }
 
         applyAutoroll =
             hasRawThrottle && (contacts.count < NUM_WHEELS || hasWorldContact);
@@ -293,9 +313,9 @@ CARL_D CARL_FI void applySuspAggregate(
 
 CARL_D CARL_FI void applyCarSuspension(
     SolverBody& body,
+    const GameState* state,
     Workspace* __restrict__ space,
-    const int carIdx,
-    const int tickCount)
+    const int carIdx)
 {
     const float brakeFactor = __ldg(&space->susp.brakeFactorPrev[carIdx]);
     const float brakeTorque = brakeFactor * (CAR_MASS * (14.25f + 1.f / 3.f));
@@ -310,7 +330,7 @@ CARL_D CARL_FI void applyCarSuspension(
         body.ang,
         body.ang.cross(up),
         brakeTorque,
-        tickCount <= 1 ? SUSP_PUSHBACK_DT_FIRST_TICK : PHYS_DT,
+        state->tickCount <= 1 ? SUSP_PUSHBACK_DT_FIRST_TICK : PHYS_DT,
         carIdx
     };
 
@@ -320,13 +340,14 @@ CARL_D CARL_FI void applyCarSuspension(
     for (int wheel = 0; wheel < NUM_WHEELS; wheel++)
     {
         const SuspensionWheelContribution contribution =
-            computeSuspWheel(body, susp, frame, wheel);
+            computeSuspWheel(body, state, susp, frame, wheel);
 
         body.vel = body.vel + contribution.directVel;
         body.ang = body.ang + contribution.directAng;
         body.deltaVel = body.deltaVel + contribution.deltaVel;
         contacts.normalSum = contacts.normalSum + contribution.contactNorm;
-        contacts.count += contribution.hasContact;
+        contacts.count += contribution.source != WHEEL_SOURCE_NONE;
+        contacts.hasArenaWheel |= contribution.source == WHEEL_SOURCE_ARENA;
     }
 
     applySuspAggregate(body, susp, space->ctMan, frame, contacts);

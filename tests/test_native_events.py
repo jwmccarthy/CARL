@@ -176,19 +176,37 @@ class NativeEventTests(unittest.TestCase):
         self.assertEqual(resized.data_ptr(), pointer)
         self.assertFalse(resized.any().item())
 
+    def test_wheels_first_approach_reaches_ball(self) -> None:
+        # The wheels compress before the car's underside strikes the rising ball.
+        self.set_car((0, 0, 1000), velocity=(0, 0, 250), rotation=(1, 0, 0, 0))
+        self.set_ball((25, 0, 1092), velocity=(0, 0, 75))
+        self.step()
+        surfaces = self.tensor(self.env.events.get_ball_touch_surfaces)
+        self.assertTrue(((surfaces & (1 << _carl.TOUCH_UNDERSIDE)) != 0).all().item())
+
     def test_flip_reset_restores_spent_jump(self) -> None:
         self.env.frameskip = 1
         self.set_car((0, 0, 1000))
         self.actions[..., -1] = 1
-        self.step()
+        self.assertTrue(((self.step() & _carl.EVENT_DOUBLE_JUMP) != 0).all().item())
 
+        # Both bodies are falling; the inverted car is already moving away
+        # from the ball when its extended wheels register the reset.
         self.actions.zero_()
-        self.set_car((0, 0, 1000), rotation=(1, 0, 0, 0))
-        self.set_ball((0, 0, 1080))
+        self.set_car((0, 0, 1000), velocity=(0, 0, -125), rotation=(1, 0, 0, 0))
+        self.set_ball((8.75, 0, 1098), velocity=(0, 0, -100))
         flags = self.step()
-
         self.assertTrue(((flags & _carl.EVENT_FLIP_RESET) != 0).all().item())
+
+        self.env.frameskip = 60
         self.assertFalse((self.step() & _carl.EVENT_FLIP_RESET).any().item())
+        obs = self.tensor(self.env.get_obs)
+        self.assertFalse(obs[..., _carl.OBS_EGO_ON_GROUND_INDEX].any().item())
+
+        self.env.frameskip = 1
+        self.actions[..., 1] = -1
+        self.actions[..., -1] = 1
+        self.assertTrue(((self.step() & _carl.EVENT_DODGE) != 0).all().item())
 
     def test_demo_is_captured_on_victim(self) -> None:
         env = _carl.Env(1, 1, 1, 7, frameskip=4, capture_events=True)
