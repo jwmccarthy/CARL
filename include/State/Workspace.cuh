@@ -5,19 +5,36 @@
 #include "../Cuda/DeviceArray.cuh"
 #include "../Physics/SuspensionUtils.cuh"
 
+constexpr int MAX_BALL_ARENA_HITS = 32;
+
 struct BroadPhase
 {
     DeviceArray<int> cellIdx;
     DeviceArray<int> numTris;
     DeviceArray<int> triPrefix;
 
-    BroadPhase(int nTotalCars)
+    BroadPhase(int nTotalCars, int nSim)
         : cellIdx(nTotalCars)
-        , numTris(nTotalCars + 1)
-        , triPrefix(nTotalCars + 1)
+        , numTris(nTotalCars + nSim + 1)
+        , triPrefix(nTotalCars + nSim + 1)
     {}
 
     void reset() { numTris.fill(0); }
+};
+
+struct BallTriHit
+{
+    DeviceArray<int> cellStart;
+    DeviceArray<int> hitCount;
+    DeviceArray<int> hitTris;
+
+    BallTriHit(int nSim)
+        : cellStart(nSim)
+        , hitCount(nSim)
+        , hitTris(nSim * MAX_BALL_ARENA_HITS)
+    {}
+
+    void reset() { hitCount.fill(0); }
 };
 
 struct CarTriNarrow
@@ -208,6 +225,7 @@ struct CarSuspension
 struct Workspace
 {    
     BroadPhase     bp;
+    BallTriHit     ballHit;
     CarTriNarrow   ctNrw;
     CarTriContact  ctCon;
     CarTriHit      ctHit;
@@ -216,7 +234,8 @@ struct Workspace
     CarSuspension  susp;
 
     Workspace(int nSim, int nCars, int nTotalCars)
-        : bp(nTotalCars)
+        : bp(nTotalCars, nSim)
+        , ballHit(nSim)
         , ctNrw(nTotalCars)
         , ctCon(ctNrw.maxCarTriPairs)
         , ctHit(nTotalCars)
@@ -228,6 +247,7 @@ struct Workspace
     void reset()
     {
         bp.reset();
+        ballHit.reset();
         ctNrw.reset();
         ctHit.reset();
         ctMan.reset();

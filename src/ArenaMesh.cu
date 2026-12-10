@@ -106,8 +106,13 @@ ArenaMesh::ArenaMesh()
     nativeV1 = DeviceArray(nativeVerts[1]);
     nativeV2 = DeviceArray(nativeVerts[2]);
 
+    // Expand triangle bounds by the ball contact radius so a ball queries one cell.
+    constexpr float ballGridMargin = BALL_COLLISION_RADIUS + 2.f;
+    static const auto ballGrid = buildBallGrid(hAabbMin, hAabbMax, ballGridMargin);
+    const auto& [hBallTriIdx, hBallPrefix] = ballGrid;
+
     // Order ball triangles by native mesh and traversal position within each cell
-    std::vector<int> ballIndices = hTriIdx;
+    std::vector<int> ballIndices = hBallTriIdx;
     const auto nativeOrderLess = [&](int a, int b)
     {
         return mesh[a] * 10000 + order[a] < mesh[b] * 10000 + order[b];
@@ -116,10 +121,11 @@ ArenaMesh::ArenaMesh()
     for (int cell = 0; cell < nCells; cell++)
     {
         std::sort(
-            ballIndices.begin() + hPrefix[cell],
-            ballIndices.begin() + hPrefix[cell + 1],
+            ballIndices.begin() + hBallPrefix[cell],
+            ballIndices.begin() + hBallPrefix[cell + 1],
             nativeOrderLess);
     }
 
     ballTriIdx = DeviceArray(ballIndices);
+    ballPrefix = DeviceArray(hBallPrefix);
 }

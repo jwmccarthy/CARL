@@ -25,6 +25,8 @@
 #include "Arena/ArenaMesh.cuh"
 #include "Cuda/Math.cuh"
 #include "RLConstants.cuh"
+#include "State/GameState.cuh"
+#include "State/Workspace.cuh"
 
 // Capacity for four manifold points per native mesh (16 meshes), plus four
 // arena planes. Keep the contact and solver row arrays sized consistently.
@@ -41,7 +43,7 @@ struct BallArenaContact
     Vec3 relPos;
     Vec3 normal;
     float depth;
-    int triangle = -1;
+    int triangle;
     Vec3 reductionPos;
 };
 
@@ -115,7 +117,7 @@ CARL_D CARL_FI int closestBallArenaInternalEdge(
     return bestEdge;
 }
 
-CARL_D CARL_FI void adjustBallArenaEdgeNormal(
+CARL_D CARL_NI void adjustBallArenaEdgeNormal(
     BallArenaContact& contact,
     const Vec3& point,
     const Tri& tri,
@@ -257,12 +259,23 @@ CARL_D CARL_FI bool sphereTriangleContact(
     float radius,
     const Tri& tri)
 {
+    const float contactRadius = radius + BALL_ARENA_CONTACT_BREAK;
+    const float aabbMargin = contactRadius + 1e-3f;
+    if (center.x + aabbMargin < fminf(tri.v0.x, fminf(tri.v1.x, tri.v2.x))
+        || center.x - aabbMargin > fmaxf(tri.v0.x, fmaxf(tri.v1.x, tri.v2.x))
+        || center.y + aabbMargin < fminf(tri.v0.y, fminf(tri.v1.y, tri.v2.y))
+        || center.y - aabbMargin > fmaxf(tri.v0.y, fmaxf(tri.v1.y, tri.v2.y))
+        || center.z + aabbMargin < fminf(tri.v0.z, fminf(tri.v1.z, tri.v2.z))
+        || center.z - aabbMargin > fmaxf(tri.v0.z, fmaxf(tri.v1.z, tri.v2.z)))
+    {
+        return false;
+    }
+
     const Vec3 point = closestPointOnTriangle(
         center, tri.v0, tri.v1, tri.v2);
     const Vec3 delta = center - point;
     const float distSq = delta.lenSq();
 
-    const float contactRadius = radius + BALL_ARENA_CONTACT_BREAK;
     if (distSq >= contactRadius * contactRadius)
         return false;
 
@@ -393,37 +406,6 @@ CARL_D CARL_FI int ballContactReplacement(
     return best;
 }
 
-CARL_D CARL_FI int nextBallArenaTriangle(
-    int* cursor,
-    const int* end,
-    int cells,
-    ArenaMesh* arena)
-{
-    int selected = -1;
-    int triIdx = -1;
-    int key = 2147483647;
-
-    // Merge cell lists in native mesh and traversal order
-    for (int cell = 0; cell < cells; cell++)
-    {
-        if (cursor[cell] >= end[cell]) continue;
-
-        const int tri = arena->ballTriIdx[cursor[cell]];
-        const int candidate = arena->nativeMesh[tri] * 10000 + arena->nativeOrder[tri];
-
-        if (candidate < key)
-        {
-            key = candidate;
-            selected = cell;
-            triIdx = tri;
-        }
-    }
-
-    if (selected >= 0) cursor[selected]++;
-
-    return triIdx;
-}
-
 CARL_D CARL_FI bool makeBallArenaContact(
     BallArenaContact& contact,
     const Vec3& center,
@@ -510,56 +492,160 @@ CARL_D CARL_FI int finishNativeBallArenaContacts(
     return count;
 }
 
+CARL_D CARL_FI void ballArenaBroadPhase(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena,
+    int simIdx,
+    bool includeSleeping)
+{
+    space->ballHit.hitCount[simIdx] = 0;
+
+    const bool sleeping = state->ball.vel[simIdx].lenSq() == 0.f
+        && state->ball.ang[simIdx].lenSq() == 0.f;
+
+    if (arena->hasNativeMetadata || (sleeping && !includeSleeping))
+    {
+        space->bp.numTris[state->nTotalCars + simIdx] = 0;
+        return;
+    }
+
+    const int cellIdx = arena->cell3DToFlatIdx(
+        arena->aabbToCell3D(state->ball.pos[simIdx]));
+    const int start = __ldg(&arena->ballPrefix[cellIdx]);
+    const int stop = __ldg(&arena->ballPrefix[cellIdx + 1]);
+
+    space->ballHit.cellStart[simIdx] = start;
+    space->bp.numTris[state->nTotalCars + simIdx] = stop - start;
+}
+
+CARL_D CARL_NI int gatherDefaultBallArenaContacts(
+    BallArenaContact* contacts,
+    const Vec3& center,
+    ArenaMesh* arena)
+{
+    const int cellIdx = arena->cell3DToFlatIdx(arena->aabbToCell3D(center));
+    const int start = __ldg(&arena->ballPrefix[cellIdx]);
+    const int stop = __ldg(&arena->ballPrefix[cellIdx + 1]);
+    if (start >= stop) return 0;
+
+    int count = 0;
+
+    for (int cursor = start; cursor < stop; cursor++)
+    {
+        const int triIdx = __ldg(&arena->ballTriIdx[cursor]);
+        BallArenaContact contact;
+
+        if (!sphereTriangleContact(contact, center, BALL_COLLISION_RADIUS, arena->ldg(triIdx)))
+            continue;
+
+        contact.reductionPos = contact.relPos;
+        contact.triangle = triIdx;
+
+        int slot;
+        if (count < 4)
+        {
+            slot = count++;
+        }
+        else
+        {
+            slot = ballContactReplacement(contacts, contact);
+        }
+
+        adjustBallArenaEdgeNormal(
+            contact, contact.point, arena->ldg(triIdx), arena->triAngs[triIdx]);
+        contact.point = center + contact.relPos + contact.normal * contact.depth;
+        contacts[slot] = contact;
+    }
+
+    return count;
+}
+
+CARL_D CARL_FI int gatherPrecomputedBallArenaContacts(
+    BallArenaContact* contacts,
+    const Vec3& center,
+    int ballIdx,
+    Workspace* space,
+    ArenaMesh* arena)
+{
+    const int hitCount = __ldg(&space->ballHit.hitCount[ballIdx]);
+    if (hitCount == 0) return 0;
+
+    if (hitCount > MAX_BALL_ARENA_HITS)
+    {
+        return gatherDefaultBallArenaContacts(contacts, center, arena);
+    }
+
+    int tris[MAX_BALL_ARENA_HITS];
+    const int base = ballIdx * MAX_BALL_ARENA_HITS;
+
+    // Sort hit triangle indices ascending so manifold reduction order matches
+    // the sorted broadphase cell scan bit-for-bit.
+    for (int i = 0; i < hitCount; i++)
+    {
+        const int key = __ldg(&space->ballHit.hitTris[base + i]);
+        int j = i - 1;
+
+        while (j >= 0 && tris[j] > key)
+        {
+            tris[j + 1] = tris[j];
+            j--;
+        }
+
+        tris[j + 1] = key;
+    }
+
+    int count = 0;
+
+    for (int i = 0; i < hitCount; i++)
+    {
+        const int triIdx = tris[i];
+        BallArenaContact contact;
+
+        if (!sphereTriangleContact(contact, center, BALL_COLLISION_RADIUS, arena->ldg(triIdx)))
+            continue;
+
+        contact.reductionPos = contact.relPos;
+        contact.triangle = triIdx;
+
+        int slot;
+        if (count < 4)
+        {
+            slot = count++;
+        }
+        else
+        {
+            slot = ballContactReplacement(contacts, contact);
+        }
+
+        adjustBallArenaEdgeNormal(
+            contact, contact.point, arena->ldg(triIdx), arena->triAngs[triIdx]);
+        contact.point = center + contact.relPos + contact.normal * contact.depth;
+        contacts[slot] = contact;
+    }
+
+    return count;
+}
+
 CARL_D CARL_FI int gatherBallArenaContacts(
     BallArenaContact* contacts,
     const Vec3& center,
     ArenaMesh* arena)
 {
-    constexpr float radius = BALL_COLLISION_RADIUS;
-    const Vec3 extent = Vec3::fill(radius + BALL_ARENA_CONTACT_BREAK);
-    const Int3 cellLo = arena->aabbToCell3D(center - extent);
-    const Int3 cellHi = arena->aabbToCell3D(center + extent);
-
-    constexpr int maxCells = 27;
-    constexpr float diameter = 2.f * (BALL_COLLISION_RADIUS + BALL_ARENA_CONTACT_BREAK);
-    static_assert(
-        diameter <= 2.f * CELL_SIZE.x &&
-        diameter <= 2.f * CELL_SIZE.y &&
-        diameter <= 2.f * CELL_SIZE.z);
-
-    int cursor[maxCells];
-    int end[maxCells];
-    int cells = 0;
-
-    // Collect the sorted triangle range for each overlapping grid cell
-    for (int z = cellLo.z; z <= cellHi.z; z++)
-    for (int y = cellLo.y; y <= cellHi.y; y++)
-    for (int x = cellLo.x; x <= cellHi.x; x++)
-    {
-        const Int3 cell = { x, y, z };
-        const int cellIdx = arena->cell3DToFlatIdx(cell);
-
-        cursor[cells] = arena->prefix[cellIdx];
-        end[cells] = arena->prefix[cellIdx + 1];
-        cells++;
-    }
+    const int cellIdx = arena->cell3DToFlatIdx(arena->aabbToCell3D(center));
+    const int start = __ldg(&arena->ballPrefix[cellIdx]);
+    const int stop = __ldg(&arena->ballPrefix[cellIdx + 1]);
 
     int count = 0;
     int mesh = -1;
     int base = 0;
     int localCount = 0;
-    int lastTri = -1;
 
     // Reduce contacts separately for each native mesh
-    while (true)
+    for (int cursor = start; cursor < stop; cursor++)
     {
-        const int triIdx = nextBallArenaTriangle(cursor, end, cells, arena);
-
-        if (triIdx < 0) break;
-        if (triIdx == lastTri) continue;
-
-        lastTri = triIdx;
-        const int current = arena->nativeMesh[triIdx];
+        const int triIdx = __ldg(&arena->ballTriIdx[cursor]);
+        const int current = __ldg(&arena->nativeMesh[triIdx]);
 
         if (arena->hasNativeMetadata && current < 0) continue;
 

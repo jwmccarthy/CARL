@@ -223,7 +223,7 @@ CARL_D CARL_FI BallTouchSurface ballCarSurface(const Vec3& localNormal)
     return localNormal.z >= 0.f ? TOUCH_ROOF : TOUCH_UNDERSIDE;
 }
 
-CARL_D CARL_FI void solveBallCarPair(
+CARL_D CARL_NI void solveBallCarPair(
     GameState* state,
     int ballIdx,
     int carIdx,

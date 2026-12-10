@@ -30,7 +30,7 @@ private:
     KernelConfig boostPadKernelConfig;
 
     void beginStep();
-    void stepBroadSusp();
+    void stepBroadSusp(bool includeSleepingBalls);
     void stepControls(const DiscreteControls* actions, EventBuffer events);
     void stepControls(const ContinuousControls* actions, EventBuffer events);
     void stepControls(const CarControls *actions, EventBuffer events);

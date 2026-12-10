@@ -143,22 +143,21 @@ __global__ void packObsKernel(
     const int agentIdx = rowStart + threadIdx.x;
     const int obsDim = observationDim(nCars, previousControls);
 
-    if (agentIdx < nAgents)
+    const bool active = agentIdx < nAgents && (!mask || mask[agentIdx / nCars]);
+    if (mask && !__syncthreads_or(active)) return;
+
+    if (active)
     {
         const int simIdx = agentIdx / nCars;
+        const StagedRow row = stagedRow(stage);
 
-        if (!mask || mask[simIdx])
+        packObservations(
+            state, simIdx, agentIdx % nCars,
+            nCars, invertOrange, row, previousControls, boostPadTimers);
+
+        if (normalize)
         {
-            const StagedRow row = stagedRow(stage);
-
-            packObservations(
-                state, simIdx, agentIdx % nCars,
-                nCars, invertOrange, row, previousControls, boostPadTimers);
-
-            if (normalize)
-            {
-                normalizeObservations(row, nCars);
-            }
+            normalizeObservations(row, nCars);
         }
     }
 
@@ -180,7 +179,10 @@ __global__ void packStateKernel(
     const int simIdx = rowStart + threadIdx.x;
     const int stateDim = packedStateDim(nCars);
 
-    if (simIdx < nSim && (!resetMask || resetMask[simIdx]))
+    const bool active = simIdx < nSim && (!resetMask || resetMask[simIdx]);
+    if (resetMask && !__syncthreads_or(active)) return;
+
+    if (active)
     {
         packState(state, simIdx, nCars, touchWindow, stagedRow(stage));
     }
@@ -189,13 +191,18 @@ __global__ void packStateKernel(
     flushStagedRows(stage, output, rowStart, rowCount, stateDim, resetMask, 1);
 }
 
-__global__ void packRewardsDonesKernel(
+__global__ void packStepTransitionKernel(
     GameState* __restrict__ state,
     float* __restrict__ rewards,
     bool* __restrict__ dones,
+    int* __restrict__ score,
+    int* __restrict__ ticks,
+    bool* __restrict__ overtime,
+    bool* __restrict__ carTouches,
     int maxTicks,
     int overtimeTimeoutTicks,
-    int noTouchTimeoutTicks)
+    int noTouchTimeoutTicks,
+    int touchWindow)
 {
     const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
     if (simIdx >= state->nSim) return;
@@ -204,10 +211,29 @@ __global__ void packRewardsDonesKernel(
     packDones(
         state, simIdx, maxTicks, overtimeTimeoutTicks,
         noTouchTimeoutTicks, dones);
+
+    const GoalState goal = state->goals[simIdx];
+    score[simIdx] = goal.blueScore - goal.orangeScore;
+    ticks[simIdx] = state->episodeTicks[simIdx];
+    overtime[simIdx] = goal.overtime;
+
+    const int nCars = state->nCars;
+    const int carBase = simIdx * nCars;
+    const int cutoff = state->tickCount - touchWindow;
+
+    for (int c = 0; c < nCars; c++)
+    {
+        const int carIdx = carBase + c;
+        carTouches[carIdx] = state->cars.ballContactTick[carIdx] > cutoff;
+    }
 }
 
 __global__ void packRawMatchStateKernel(
-    GameState* state, int* score, int* ticks, const bool* resetMask)
+    GameState* __restrict__ state,
+    int* __restrict__ score,
+    int* __restrict__ ticks,
+    bool* __restrict__ overtime,
+    const bool* __restrict__ resetMask)
 {
     const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
     if (simIdx >= state->nSim) return;
@@ -216,15 +242,7 @@ __global__ void packRawMatchStateKernel(
     const GoalState goal = state->goals[simIdx];
     score[simIdx] = goal.blueScore - goal.orangeScore;
     ticks[simIdx] = state->episodeTicks[simIdx];
-}
-
-__global__ void packOvertimeKernel(GameState* state, bool* overtime, const bool* resetMask)
-{
-    const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (simIdx >= state->nSim) return;
-    if (resetMask && !resetMask[simIdx]) return;
-
-    packOvertime(state, simIdx, overtime);
+    overtime[simIdx] = goal.overtime;
 }
 
 __global__ void setBallKernel(
@@ -232,17 +250,22 @@ __global__ void setBallKernel(
     BallInput input,
     const int64_t* __restrict__ indices,
     int nSelected,
-    const bool* __restrict__ resetMask)
+    const bool* __restrict__ resetMask,
+    const int64_t* __restrict__ sourceIndices,
+    int bankSize)
 {
-    const int sourceSimIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (sourceSimIdx >= nSelected) return;
-    if (resetMask && !resetMask[sourceSimIdx]) return;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nSelected) return;
+    if (resetMask && !resetMask[idx]) return;
 
-    const int64_t targetSimIdx64 = indices ? indices[sourceSimIdx] : sourceSimIdx;
+    const int64_t targetSimIdx64 = indices ? indices[idx] : idx;
     if (targetSimIdx64 < 0 || targetSimIdx64 >= state->nSim) return;
 
+    const int64_t srcSimIdx64 = sourceIndices ? sourceIndices[idx] : idx;
+    if (srcSimIdx64 < 0 || srcSimIdx64 >= bankSize) return;
+
     const int targetSimIdx = static_cast<int>(targetSimIdx64);
-    const int offset = sourceSimIdx * 3;
+    const int64_t offset = srcSimIdx64 * 3;
 
     state->ball.pos[targetSimIdx] = {
         input.position[offset], input.position[offset + 1], input.position[offset + 2]
@@ -267,24 +290,30 @@ __global__ void setCarKernel(
     CarInput input,
     const int64_t* __restrict__ indices,
     int nSelected,
-    const bool* __restrict__ resetMask)
+    const bool* __restrict__ resetMask,
+    const int64_t* __restrict__ sourceIndices,
+    int bankSize)
 {
     const int nCars = state->nCars;
-    const int sourceCarIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (sourceCarIdx >= nSelected * nCars) return;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nSelected * nCars) return;
 
-    const int sourceSimIdx = sourceCarIdx / nCars;
-    if (resetMask && !resetMask[sourceSimIdx]) return;
+    const int simSlot = idx / nCars;
+    if (resetMask && !resetMask[simSlot]) return;
 
-    const int localCarIdx = sourceCarIdx % nCars;
-    const int64_t targetSimIdx64 = indices ? indices[sourceSimIdx] : sourceSimIdx;
+    const int localCarIdx = idx % nCars;
+    const int64_t targetSimIdx64 = indices ? indices[simSlot] : simSlot;
 
     if (targetSimIdx64 < 0 || targetSimIdx64 >= state->nSim) return;
 
-    const int carIdx = static_cast<int>(targetSimIdx64) * nCars + localCarIdx;
+    const int64_t srcSimIdx64 = sourceIndices ? sourceIndices[simSlot] : simSlot;
+    if (srcSimIdx64 < 0 || srcSimIdx64 >= bankSize) return;
 
-    const int vecOffset = sourceCarIdx * 3;
-    const int rotOffset = sourceCarIdx * 4;
+    const int carIdx = static_cast<int>(targetSimIdx64) * nCars + localCarIdx;
+    const int64_t srcCarIdx = srcSimIdx64 * nCars + localCarIdx;
+
+    const int64_t vecOffset = srcCarIdx * 3;
+    const int64_t rotOffset = srcCarIdx * 4;
     const float previousBoost = state->cars.internal[carIdx].boost;
 
     const Vec3 carPos = {
@@ -297,8 +326,8 @@ __global__ void setCarKernel(
     };
 
     const int isDemoed = input.byteDemoed
-        ? static_cast<const uint8_t*>(input.demoed)[sourceCarIdx]
-        : static_cast<const int32_t*>(input.demoed)[sourceCarIdx];
+        ? static_cast<const uint8_t*>(input.demoed)[srcCarIdx]
+        : static_cast<const int32_t*>(input.demoed)[srcCarIdx];
 
     state->cars.pos[carIdx] = carPos;
     state->cars.rot[carIdx] = carRot;
@@ -328,7 +357,7 @@ __global__ void setCarKernel(
 
     if (input.internalState)
     {
-        const int offset = sourceCarIdx * CAR_INTERNAL_SIZE;
+        const int64_t offset = srcCarIdx * CAR_INTERNAL_SIZE;
         const float* values = input.internalState + offset;
         CarInternalState internal{};
 
@@ -354,7 +383,7 @@ __global__ void setCarKernel(
         internal.isBoosting = values[CAR_INT_IS_BOOSTING] != 0.f;
         internal.boostingTime = values[CAR_INT_BOOSTING_TIME];
         internal.boost = input.boost
-            ? fminf(BOOST_MAX, fmaxf(0.f, input.boost[sourceCarIdx]))
+            ? fminf(BOOST_MAX, fmaxf(0.f, input.boost[srcCarIdx]))
             : previousBoost;
 
         state->cars.internal[carIdx] = internal;
@@ -363,7 +392,7 @@ __global__ void setCarKernel(
     else if (input.boost)
     {
         state->cars.internal[carIdx].boost = fminf(
-            BOOST_MAX, fmaxf(0.f, input.boost[sourceCarIdx]));
+            BOOST_MAX, fmaxf(0.f, input.boost[srcCarIdx]));
     }
 
     // The saved latch is the previous jump input, even when the remaining
@@ -375,7 +404,7 @@ __global__ void setCarKernel(
     space->susp.throttleVal[carIdx] = 0.f;
     space->susp.rawThrottle[carIdx] = 0.f;
     space->susp.handbrakeVal[carIdx] = input.internalState
-        ? input.internalState[sourceCarIdx * CAR_INTERNAL_SIZE + CAR_INT_HANDBRAKE]
+        ? input.internalState[srcCarIdx * CAR_INTERNAL_SIZE + CAR_INT_HANDBRAKE]
         : 0.f;
     space->susp.steerAngle[carIdx] = 0.f;
     space->susp.jumpImpulse[carIdx] = Vec3::zero();
@@ -412,20 +441,24 @@ __global__ void setCarKernel(
 
 __global__ void setMatchStateKernel(GameState* state, const int32_t* blue,
     const int32_t* orange, const int32_t* ticks, const int64_t* indices,
-    int nSelected, const bool* resetMask)
+    int nSelected, const bool* resetMask,
+    const int64_t* sourceIndices, int bankSize)
 {
-    const int source = blockIdx.x * blockDim.x + threadIdx.x;
-    if (source >= nSelected) return;
-    if (resetMask && !resetMask[source]) return;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nSelected) return;
+    if (resetMask && !resetMask[idx]) return;
 
-    const int64_t target = indices ? indices[source] : source;
+    const int64_t target = indices ? indices[idx] : idx;
     if (target < 0 || target >= state->nSim) return;
 
-    state->goals[target].blueScore = blue[source];
-    state->goals[target].orangeScore = orange[source];
+    const int64_t src = sourceIndices ? sourceIndices[idx] : idx;
+    if (src < 0 || src >= bankSize) return;
+
+    state->goals[target].blueScore = blue[src];
+    state->goals[target].orangeScore = orange[src];
     state->goals[target].lastScorer = 0;
     state->goals[target].overtime = false;
-    state->episodeTicks[target] = ticks[source];
+    state->episodeTicks[target] = ticks[src];
 }
 
 __global__ void resetBoostPadsKernel(
@@ -511,6 +544,8 @@ EnvIO::EnvIO(
     actShape[2] = ACT_PER_CAR;
     rewardShape[0] = nSim;
     doneShape[0] = nSim;
+    carTouchShape[0] = nSim;
+    carTouchShape[1] = nCars;
 
     CUDA_CHECK(cudaMalloc(&d_obs, nSim * nCars * obsDim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_transitionObs, nSim * nCars * obsDim * sizeof(float)));
@@ -527,8 +562,9 @@ EnvIO::EnvIO(
     CUDA_CHECK(cudaMalloc(&d_transitionEpisodeTicks, nSim * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_overtime, nSim * sizeof(bool)));
     CUDA_CHECK(cudaMalloc(&d_transitionOvertime, nSim * sizeof(bool)));
+    CUDA_CHECK(cudaMalloc(&d_transitionCarTouches, nSim * nCars * sizeof(bool)));
 
-    perSimConfig.setBlockDim(32)
+    perSimConfig.setBlockDim(128)
         .setGridFromThreads(nSim)
         .setStream(stream);
 
@@ -566,6 +602,7 @@ EnvIO::~EnvIO()
     CUDA_CHECK(cudaFree(d_transitionEpisodeTicks));
     CUDA_CHECK(cudaFree(d_overtime));
     CUDA_CHECK(cudaFree(d_transitionOvertime));
+    CUDA_CHECK(cudaFree(d_transitionCarTouches));
 }
 
 void EnvIO::packState(GameState* d_gameState, const bool* resetMask)
@@ -588,29 +625,21 @@ void EnvIO::packObs(GameState* d_state, const bool* resetMask)
         invertOrange, normalize, previousControls, boostPadTimers);
 }
 
-void EnvIO::packTransitionObs(GameState* d_state)
+void EnvIO::packTransitionObs(GameState* d_state, const bool* mask)
 {
     packObsConfig.launch(packObsKernel,
-        d_state, d_transitionObs, (const bool*)nullptr,
+        d_state, d_transitionObs, mask,
         invertOrange, normalize, previousControls, boostPadTimers);
 }
 
-void EnvIO::packRewardsDones(GameState* d_state)
+void EnvIO::packRewardsDones(GameState* d_state, int touchWindow)
 {
-    packRewardsDonesKernel<<<perSimConfig.gridDim,
+    packStepTransitionKernel<<<perSimConfig.gridDim,
         perSimConfig.blockDim, 0, stream>>>(
         d_state, d_rewards, d_dones,
-        maxTicks, overtimeTimeoutTicks, noTouchTimeoutTicks);
-
-    CUDA_CHECK(cudaGetLastError());
-
-    packRawMatchStateKernel<<<perSimConfig.gridDim, perSimConfig.blockDim, 0, stream>>>(
-        d_state, d_transitionScoreDifference, d_transitionEpisodeTicks, nullptr);
-
-    CUDA_CHECK(cudaGetLastError());
-
-    packOvertimeKernel<<<perSimConfig.gridDim, perSimConfig.blockDim, 0, stream>>>(
-        d_state, d_transitionOvertime, nullptr);
+        d_transitionScoreDifference, d_transitionEpisodeTicks,
+        d_transitionOvertime, d_transitionCarTouches,
+        maxTicks, overtimeTimeoutTicks, noTouchTimeoutTicks, touchWindow);
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -618,12 +647,7 @@ void EnvIO::packRewardsDones(GameState* d_state)
 void EnvIO::packRawMatchState(GameState* d_state, const bool* resetMask)
 {
     packRawMatchStateKernel<<<perSimConfig.gridDim, perSimConfig.blockDim, 0, stream>>>(
-        d_state, d_scoreDifference, d_episodeTicks, resetMask);
-
-    CUDA_CHECK(cudaGetLastError());
-
-    packOvertimeKernel<<<perSimConfig.gridDim, perSimConfig.blockDim, 0, stream>>>(
-        d_state, d_overtime, resetMask);
+        d_state, d_scoreDifference, d_episodeTicks, d_overtime, resetMask);
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -693,6 +717,11 @@ DLManagedTensor* EnvIO::getTransitionOvertimeTensor()
     return makeBoolTensor(d_transitionOvertime, doneShape, 1);
 }
 
+DLManagedTensor* EnvIO::getTransitionCarTouchesTensor()
+{
+    return makeBoolTensor(d_transitionCarTouches, carTouchShape, 2);
+}
+
 // Copy external device action tensor into internal buffer (D2D, same stream)
 void EnvIO::setActions(const int32_t* src)
 {
@@ -716,20 +745,24 @@ void EnvIO::setBall(
     const int64_t* simulationIndices,
     int nSelected,
     const bool* resetMask,
-    bool primeContacts)
+    bool primeContacts,
+    const int64_t* sourceIndices,
+    int bankSize)
 {
     if (nSelected < 0) nSelected = nSim;
     if (nSelected == 0) return;
+    if (bankSize < 0) bankSize = nSelected;
 
     const BallInput input = { pos, vel, ang };
 
     const KernelConfig config = KernelConfig{}
-        .setBlockDim(32)
+        .setBlockDim(128)
         .setGridFromThreads(nSelected)
         .setStream(stream);
 
     setBallKernel<<<config.gridDim, config.blockDim, 0, stream>>>(
-        d_state, input, simulationIndices, nSelected, resetMask);
+        d_state, input, simulationIndices, nSelected, resetMask,
+        sourceIndices, bankSize);
 
     CUDA_CHECK(cudaGetLastError());
 
@@ -793,10 +826,13 @@ void EnvIO::setCar(
     const float* internalState,
     const int64_t* simulationIndices,
     int nSelected,
-    const bool* resetMask)
+    const bool* resetMask,
+    const int64_t* sourceIndices,
+    int bankSize)
 {
     if (nSelected < 0) nSelected = nSim;
     if (nSelected == 0) return;
+    if (bankSize < 0) bankSize = nSelected;
 
     const CarInput input = {
         .position = pos,
@@ -816,7 +852,8 @@ void EnvIO::setCar(
 
     setCarKernel<<<perCarConfig.gridDim,
         perCarConfig.blockDim, 0, stream>>>(
-        d_state, d_space, input, simulationIndices, nSelected, resetMask);
+        d_state, d_space, input, simulationIndices, nSelected, resetMask,
+        sourceIndices, bankSize);
         
     CUDA_CHECK(cudaGetLastError());
 
@@ -830,17 +867,19 @@ void EnvIO::setCar(
 void EnvIO::setMatchState(
     GameState* d_state, const int32_t* blueScore,
     const int32_t* orangeScore, const int32_t* episodeTicks,
-    const int64_t* simulationIndices, int nSelected, const bool* resetMask)
+    const int64_t* simulationIndices, int nSelected, const bool* resetMask,
+    const int64_t* sourceIndices, int bankSize)
 {
     if (nSelected < 0) nSelected = nSim;
     if (nSelected == 0) return;
+    if (bankSize < 0) bankSize = nSelected;
 
-    const KernelConfig config = KernelConfig{}.setBlockDim(32)
+    const KernelConfig config = KernelConfig{}.setBlockDim(128)
         .setGridFromThreads(nSelected).setStream(stream);
 
     setMatchStateKernel<<<config.gridDim, config.blockDim, 0, stream>>>(
         d_state, blueScore, orangeScore, episodeTicks,
-        simulationIndices, nSelected, resetMask);
+        simulationIndices, nSelected, resetMask, sourceIndices, bankSize);
         
     CUDA_CHECK(cudaGetLastError());
 }

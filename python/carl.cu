@@ -22,9 +22,14 @@ static py::capsule toCapsule(py::object obj, cudaStream_t stream)
         return obj.cast<py::capsule>();
     }
 
-    return obj.attr("__dlpack__")(
-        py::arg("stream") = reinterpret_cast<intptr_t>(stream)
-    ).cast<py::capsule>();
+    if (stream)
+    {
+        return obj.attr("__dlpack__")(
+            py::arg("stream") = reinterpret_cast<intptr_t>(stream)
+        ).cast<py::capsule>();
+    }
+
+    return obj.attr("__dlpack__")().cast<py::capsule>();
 }
 
 // Only delete if still named "dltensor" - consumers rename to prevent double-free
@@ -83,20 +88,6 @@ struct PendingReset
 {
     std::vector<py::object> inputs;
     cudaEvent_t complete = nullptr;
-
-    explicit PendingReset(std::vector<py::object> inputs)
-        : inputs(std::move(inputs))
-    {
-        CUDA_CHECK(cudaEventCreateWithFlags(&complete, cudaEventDisableTiming));
-    }
-
-    PendingReset(const PendingReset&) = delete;
-    PendingReset& operator=(const PendingReset&) = delete;
-
-    ~PendingReset()
-    {
-        CUDA_CHECK(cudaEventDestroy(complete));
-    }
 };
 
 // Holds env + I/O, DLPack tensors to Python are non-owning views over EnvIO buffers
@@ -105,7 +96,111 @@ class EnvWrapper
     RLEnvironment env;
     EnvIO io;
     int frameskip;
+    bool packState;
+    bool transitionObsDoneOnly;
     std::deque<PendingReset> pendingResets;
+    std::vector<cudaEvent_t> eventPool;
+#ifndef CARL_USE_HIP
+    cudaGraphExec_t stepGraphExec = nullptr;
+    cudaGraphExec_t continuousStepGraphExec = nullptr;
+#endif
+
+    cudaEvent_t acquireEvent()
+    {
+        if (!eventPool.empty())
+        {
+            cudaEvent_t event = eventPool.back();
+            eventPool.pop_back();
+            return event;
+        }
+
+        cudaEvent_t event = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        return event;
+    }
+
+    void destroyStepGraphs()
+    {
+#ifndef CARL_USE_HIP
+        if (stepGraphExec)
+        {
+            CUDA_CHECK(cudaGraphExecDestroy(stepGraphExec));
+            stepGraphExec = nullptr;
+        }
+        if (continuousStepGraphExec)
+        {
+            CUDA_CHECK(cudaGraphExecDestroy(continuousStepGraphExec));
+            continuousStepGraphExec = nullptr;
+        }
+#endif
+    }
+
+    void runStepBody(bool continuous)
+    {
+        io.events.clearBuffers();
+
+        for (int tick = 0; tick < frameskip; tick++)
+        {
+            if (continuous)
+            {
+                env.step(io.getContinuousActions(), io.events.tickBuffer(tick));
+            }
+            else
+            {
+                env.step(io.getActions(), io.events.tickBuffer(tick));
+            }
+        }
+
+        io.packRewardsDones(env.getDeviceState(), frameskip);
+        if (packState) io.packTransitionState(env.getDeviceState(), frameskip);
+        io.packTransitionObs(
+            env.getDeviceState(),
+            transitionObsDoneOnly ? io.getDones() : nullptr);
+        env.resetDones(
+            io.getMaxTicks(), io.getOvertimeTimeoutTicks(),
+            io.getNoTouchTimeoutTicks(), io.events.buffer());
+        io.packRawMatchState(env.getDeviceState());
+        io.packObs(env.getDeviceState());
+        if (packState) io.packState(env.getDeviceState());
+    }
+
+    void launchStepBody(bool continuous)
+    {
+        io.events.waitForConsumers();
+
+#ifndef CARL_USE_HIP
+        cudaGraphExec_t& graphExec = continuous
+            ? continuousStepGraphExec
+            : stepGraphExec;
+
+        if (!graphExec)
+        {
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(env.getStream(), &status) == cudaSuccess
+                && status == cudaStreamCaptureStatusNone)
+            {
+                const cudaError_t err = cudaStreamBeginCapture(
+                    env.getStream(), cudaStreamCaptureModeRelaxed);
+                if (err == cudaSuccess)
+                {
+                    runStepBody(continuous);
+                    cudaGraph_t graph = nullptr;
+                    CUDA_CHECK(cudaStreamEndCapture(env.getStream(), &graph));
+                    CUDA_CHECK(cudaGraphInstantiateWithFlags(&graphExec, graph, 0));
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                }
+            }
+        }
+
+        if (graphExec)
+        {
+            CUDA_CHECK(cudaGraphLaunch(graphExec, env.getStream()));
+            return;
+        }
+#endif
+
+        runStepBody(continuous);
+    }
 
     void releaseResetInputs()
     {
@@ -115,6 +210,7 @@ class EnvWrapper
             if (status == cudaErrorNotReady) return;
 
             CUDA_CHECK(status);
+            eventPool.push_back(pendingResets.front().complete);
             pendingResets.pop_front();
         }
     }
@@ -123,8 +219,9 @@ class EnvWrapper
     {
         releaseResetInputs();
         std::vector<py::object> inputs(capsules.begin(), capsules.end());
-        pendingResets.emplace_back(std::move(inputs));
-        CUDA_CHECK(cudaEventRecord(pendingResets.back().complete, env.getStream()));
+        cudaEvent_t complete = acquireEvent();
+        pendingResets.push_back({ std::move(inputs), complete });
+        CUDA_CHECK(cudaEventRecord(complete, env.getStream()));
     }
 
     const int32_t* actionData(const DLManagedTensor* tensor) const
@@ -261,9 +358,10 @@ class EnvWrapper
         const char* name,
         std::initializer_list<int64_t> shape,
         uint8_t type,
-        uint8_t bits) const
+        uint8_t bits,
+        bool orderStream = true) const
     {
-        py::capsule capsule = toCapsule(obj, env.getStream());
+        py::capsule capsule = toCapsule(obj, orderStream ? env.getStream() : nullptr);
         const DLManagedTensor* managed = capsule.get_pointer<DLManagedTensor>();
         if (!managed) throw py::value_error("invalid DLPack tensor");
 
@@ -323,12 +421,16 @@ public:
         bool previousControls,
         bool captureBallTouches,
         bool captureEvents,
-        bool boostPadTimers)
+        bool boostPadTimers,
+        bool packState,
+        bool transitionObsDoneOnly)
         : env(nSim, nBlue, nOrange, seed)
         , io(nSim, env.getNCars(), env.getStream(), invertOrange, normalize,
              previousControls, frameskip, captureBallTouches, captureEvents,
              boostPadTimers)
         , frameskip(frameskip)
+        , packState(packState)
+        , transitionObsDoneOnly(transitionObsDoneOnly)
     {
         if (frameskip < 1)
         {
@@ -337,18 +439,34 @@ public:
 
         env.reset();
         io.packObs(env.getDeviceState());
-        io.packState(env.getDeviceState());
-        io.packTransitionState(env.getDeviceState(), 1);
-        io.packRewardsDones(env.getDeviceState());
+        if (packState)
+        {
+            io.packState(env.getDeviceState());
+            io.packTransitionState(env.getDeviceState(), 1);
+        }
+        io.packRewardsDones(env.getDeviceState(), 1);
         io.packRawMatchState(env.getDeviceState());
     }
 
     ~EnvWrapper()
     {
-        if (pendingResets.empty()) return;
+        destroyStepGraphs();
 
-        CUDA_CHECK(cudaStreamSynchronize(env.getStream()));
-        pendingResets.clear();
+        if (!pendingResets.empty())
+        {
+            CUDA_CHECK(cudaStreamSynchronize(env.getStream()));
+            for (auto& pending : pendingResets)
+            {
+                CUDA_CHECK(cudaEventDestroy(pending.complete));
+            }
+            pendingResets.clear();
+        }
+
+        for (cudaEvent_t event : eventPool)
+        {
+            CUDA_CHECK(cudaEventDestroy(event));
+        }
+        eventPool.clear();
     }
 
     py::object step(py::object actions)
@@ -358,22 +476,7 @@ public:
         py::capsule capsule = toCapsule(actions, env.getStream());
         const DLManagedTensor* actTensor = capsule.get_pointer<DLManagedTensor>();
         io.setActions(actionData(actTensor));
-        io.events.clear();
-
-        for (int tick = 0; tick < frameskip; tick++)
-        {
-            env.step(io.getActions(), io.events.tickBuffer(tick));
-        }
-        
-        io.packRewardsDones(env.getDeviceState());
-        io.packTransitionState(env.getDeviceState(), frameskip);
-        io.packTransitionObs(env.getDeviceState());
-        env.resetDones(
-            io.getMaxTicks(), io.getOvertimeTimeoutTicks(),
-            io.getNoTouchTimeoutTicks(), io.events.buffer());
-        io.packRawMatchState(env.getDeviceState());
-        io.packObs(env.getDeviceState());
-        io.packState(env.getDeviceState());
+        launchStepBody(false);
 
         return tensorToCapsule(io.getObsTensor());
     }
@@ -385,22 +488,7 @@ public:
         py::capsule capsule = toCapsule(actions, env.getStream());
         const DLManagedTensor* actTensor = capsule.get_pointer<DLManagedTensor>();
         io.setContinuousActions(continuousActionData(actTensor));
-        io.events.clear();
-
-        for (int tick = 0; tick < frameskip; tick++)
-        {
-            env.step(io.getContinuousActions(), io.events.tickBuffer(tick));
-        }
-
-        io.packRewardsDones(env.getDeviceState());
-        io.packTransitionState(env.getDeviceState(), frameskip);
-        io.packTransitionObs(env.getDeviceState());
-        env.resetDones(
-            io.getMaxTicks(), io.getOvertimeTimeoutTicks(),
-            io.getNoTouchTimeoutTicks(), io.events.buffer());
-        io.packRawMatchState(env.getDeviceState());
-        io.packObs(env.getDeviceState());
-        io.packState(env.getDeviceState());
+        launchStepBody(true);
 
         return tensorToCapsule(io.getObsTensor());
     }
@@ -412,9 +500,12 @@ public:
         env.reset();
         io.events.reset();
         io.packObs(env.getDeviceState());
-        io.packState(env.getDeviceState());
-        io.packTransitionState(env.getDeviceState(), 1);
-        io.packRewardsDones(env.getDeviceState());
+        if (packState)
+        {
+            io.packState(env.getDeviceState());
+            io.packTransitionState(env.getDeviceState(), 1);
+        }
+        io.packRewardsDones(env.getDeviceState(), 1);
         io.packRawMatchState(env.getDeviceState());
     }
 
@@ -424,7 +515,7 @@ public:
         env.resetSelected(static_cast<const bool*>(data(selected.tensor)), io.events.buffer());
         io.packRawMatchState(env.getDeviceState());
         io.packObs(env.getDeviceState());
-        io.packState(env.getDeviceState());
+        if (packState) io.packState(env.getDeviceState());
         retainInputs({selected.capsule});
     }
 
@@ -575,7 +666,8 @@ public:
         py::object orangeScore,
         py::object episodeTicks,
         py::object simulationIndices,
-        py::object resetMask)
+        py::object resetMask,
+        py::object sourceIndices)
     {
         releaseResetInputs();
 
@@ -584,6 +676,13 @@ public:
             throw py::value_error("specify reset_mask or simulation_indices, not both");
         }
 
+        bool ordered = false;
+        const auto nextOrder = [&]() {
+            const bool need = !ordered;
+            ordered = true;
+            return need;
+        };
+
         int nSelected = env.getNSim();
         std::optional<TensorView> selection;
         const int64_t* selected = nullptr;
@@ -591,6 +690,7 @@ public:
         {
             selection.emplace(selectionData(simulationIndices, nSelected));
             selected = static_cast<const int64_t*>(data(selection->tensor));
+            ordered = true;
         }
 
         const bool* mask = nullptr;
@@ -598,30 +698,54 @@ public:
         if (!resetMask.is_none())
         {
             maskTensor.emplace(tensorData(resetMask, "reset_mask",
-                { env.getNSim() }, kDLBool, 8));
+                { env.getNSim() }, kDLBool, 8, nextOrder()));
             mask = static_cast<const bool*>(data(maskTensor->tensor));
         }
 
+        const int64_t* source = nullptr;
+        std::optional<TensorView> sourceTensor;
+        int64_t bankSize = nSelected;
+
+        py::capsule ballPosCapsule = toCapsule(
+            ballPosition, nextOrder() ? env.getStream() : nullptr);
+        const DLManagedTensor* ballPosManaged = ballPosCapsule.get_pointer<DLManagedTensor>();
+        if (!ballPosManaged) throw py::value_error("invalid DLPack tensor");
+        const DLTensor ballPosTensor = ballPosManaged->dl_tensor;
+
+        if (!sourceIndices.is_none())
+        {
+            sourceTensor.emplace(tensorData(sourceIndices, "source_indices",
+                { nSelected }, kDLInt, 64, false));
+            source = static_cast<const int64_t*>(data(sourceTensor->tensor));
+
+            if (ballPosTensor.ndim != 2 || ballPosTensor.shape[0] < 1)
+            {
+                throw py::value_error("ball_position has an invalid shape");
+            }
+            bankSize = ballPosTensor.shape[0];
+        }
+
         // Validate every input before submitting any state-changing kernels.
-        const auto ballPos = tensorData(ballPosition, "ball_position",
-            { nSelected, 3 }, kDLFloat, 32);
+        validateTensor(ballPosTensor, "ball_position",
+            { bankSize, 3 }, kDLFloat, 32);
+        const TensorView ballPos = { std::move(ballPosCapsule), ballPosTensor };
         const auto ballVel = tensorData(ballVelocity, "ball_velocity",
-            { nSelected, 3 }, kDLFloat, 32);
+            { bankSize, 3 }, kDLFloat, 32, false);
         const auto ballAng = tensorData(ballAngularVelocity, "ball_angular_velocity",
-            { nSelected, 3 }, kDLFloat, 32);
+            { bankSize, 3 }, kDLFloat, 32, false);
         const std::initializer_list<int64_t> vecShape = {
-            nSelected, env.getNCars(), 3
+            bankSize, env.getNCars(), 3
         };
         const auto carPos = tensorData(carPosition, "car_position",
-            vecShape, kDLFloat, 32);
+            vecShape, kDLFloat, 32, false);
         const auto carRot = tensorData(carRotation, "car_rotation",
-            { nSelected, env.getNCars(), 4 }, kDLFloat, 32);
+            { bankSize, env.getNCars(), 4 }, kDLFloat, 32, false);
         const auto carVel = tensorData(carVelocity, "car_velocity",
-            vecShape, kDLFloat, 32);
+            vecShape, kDLFloat, 32, false);
         const auto carAng = tensorData(carAngularVelocity, "car_angular_velocity",
-            vecShape, kDLFloat, 32);
+            vecShape, kDLFloat, 32, false);
 
-        py::capsule demoCapsule = toCapsule(carDemoed, env.getStream());
+        py::capsule demoCapsule = toCapsule(carDemoed, nullptr);
         const DLManagedTensor* demoTensor = demoCapsule.get_pointer<DLManagedTensor>();
         if (!demoTensor) throw py::value_error("invalid DLPack tensor");
         const DLTensor demo = demoTensor->dl_tensor;
@@ -631,14 +755,14 @@ public:
             throw py::type_error("car_demoed must have dtype bool or int32");
         }
         validateTensor(demo, "car_demoed",
-            { nSelected, env.getNCars() }, demo.dtype.code, demo.dtype.bits);
+            { bankSize, env.getNCars() }, demo.dtype.code, demo.dtype.bits);
 
         const float* boostData = nullptr;
         std::optional<TensorView> boostTensor;
         if (!carBoost.is_none())
         {
             boostTensor.emplace(tensorData(carBoost, "car_boost",
-                { nSelected, env.getNCars() }, kDLFloat, 32));
+                { bankSize, env.getNCars() }, kDLFloat, 32, false));
             boostData = static_cast<const float*>(data(boostTensor->tensor));
         }
         const float* internalData = nullptr;
@@ -646,7 +770,7 @@ public:
         if (!carInternalState.is_none())
         {
             internalTensor.emplace(tensorData(carInternalState, "car_internal_state",
-                { nSelected, env.getNCars(), CAR_INTERNAL_SIZE }, kDLFloat, 32));
+                { bankSize, env.getNCars(), CAR_INTERNAL_SIZE }, kDLFloat, 32, false));
             internalData = static_cast<const float*>(data(internalTensor->tensor));
         }
 
@@ -659,9 +783,9 @@ public:
         std::optional<TensorView> blue, orange, ticks;
         if (hasMatch)
         {
-            blue.emplace(tensorData(blueScore, "blue_score", { nSelected }, kDLInt, 32));
-            orange.emplace(tensorData(orangeScore, "orange_score", { nSelected }, kDLInt, 32));
-            ticks.emplace(tensorData(episodeTicks, "episode_ticks", { nSelected }, kDLInt, 32));
+            blue.emplace(tensorData(blueScore, "blue_score", { bankSize }, kDLInt, 32, false));
+            orange.emplace(tensorData(orangeScore, "orange_score", { bankSize }, kDLInt, 32, false));
+            ticks.emplace(tensorData(episodeTicks, "episode_ticks", { bankSize }, kDLInt, 32, false));
         }
         if (nSelected == 0) return;
 
@@ -671,6 +795,7 @@ public:
                 maskTensor->capsule, ballPos.capsule, ballVel.capsule, ballAng.capsule,
                 carPos.capsule, carRot.capsule, carVel.capsule, carAng.capsule, demoCapsule
             };
+            if (sourceTensor) inputs.push_back(sourceTensor->capsule);
             if (boostTensor) inputs.push_back(boostTensor->capsule);
             if (internalTensor) inputs.push_back(internalTensor->capsule);
             if (hasMatch)
@@ -680,14 +805,17 @@ public:
                 inputs.push_back(ticks->capsule);
             }
 
-            pendingResets.emplace_back(std::move(inputs));
+            pendingResets.push_back({ std::move(inputs), acquireEvent() });
         }
+
+        const int bankCount = static_cast<int>(bankSize);
 
         io.resetBoostPads(env.getDeviceState(), selected, nSelected, mask);
         io.setBall(env.getDeviceState(),
             static_cast<const float*>(data(ballPos.tensor)),
             static_cast<const float*>(data(ballVel.tensor)),
-            static_cast<const float*>(data(ballAng.tensor)), selected, nSelected, mask, false);
+            static_cast<const float*>(data(ballAng.tensor)),
+            selected, nSelected, mask, false, source, bankCount);
         // setCar installs all poses before reconstructing suspension contacts,
         // including rays against other restored cars. It also clears touch history.
         io.setCar(env.getDeviceState(), env.getDeviceWorkspace(), env.getDeviceArena(),
@@ -695,18 +823,20 @@ public:
             static_cast<const float*>(data(carRot.tensor)),
             static_cast<const float*>(data(carVel.tensor)),
             static_cast<const float*>(data(carAng.tensor)),
-            data(demo), byteDemoed, boostData, internalData, selected, nSelected, mask);
+            data(demo), byteDemoed, boostData, internalData,
+            selected, nSelected, mask, source, bankCount);
         if (hasMatch)
         {
             io.setMatchState(env.getDeviceState(),
                 static_cast<const int32_t*>(data(blue->tensor)),
                 static_cast<const int32_t*>(data(orange->tensor)),
-                static_cast<const int32_t*>(data(ticks->tensor)), selected, nSelected, mask);
+                static_cast<const int32_t*>(data(ticks->tensor)),
+                selected, nSelected, mask, source, bankCount);
         }
 
         // Current outputs only: terminal successors/rewards/dones belong to step().
         io.packObs(env.getDeviceState(), mask);
-        io.packState(env.getDeviceState(), mask);
+        if (packState) io.packState(env.getDeviceState(), mask);
         io.packRawMatchState(env.getDeviceState(), mask);
 
         if (mask)
@@ -716,6 +846,10 @@ public:
         else
         {
             CUDA_CHECK(cudaStreamSynchronize(env.getStream()));
+            for (auto& pending : pendingResets)
+            {
+                eventPool.push_back(pending.complete);
+            }
             pendingResets.clear();
         }
     }
@@ -818,6 +952,7 @@ public:
 
     py::object getOvertime() { return tensorToCapsule(io.getOvertimeTensor()); }
     py::object getTransitionOvertime() { return tensorToCapsule(io.getTransitionOvertimeTensor()); }
+    py::object getTransitionCarTouches() { return tensorToCapsule(io.getTransitionCarTouchesTensor()); }
 
     int getObsDim() const { return io.getObsDim(); }
     int getActDim() const { return io.getActDim(); }
@@ -847,6 +982,7 @@ public:
             throw py::value_error("max_ticks must be at least 1");
         }
         io.setMaxTicks(ticks);
+        destroyStepGraphs();
     }
 
     void setNoTouchTimeoutTicks(int ticks)
@@ -856,6 +992,7 @@ public:
             throw py::value_error("no_touch_timeout_ticks must be non-negative");
         }
         io.setNoTouchTimeoutTicks(ticks);
+        destroyStepGraphs();
     }
 
     void setOvertimeTimeoutTicks(int ticks)
@@ -865,6 +1002,7 @@ public:
             throw py::value_error("overtime_timeout_ticks must be at least 1");
         }
         io.setOvertimeTimeoutTicks(ticks);
+        destroyStepGraphs();
     }
 
     int getFrameskip() const { return frameskip; }
@@ -877,6 +1015,30 @@ public:
         }
         io.events.resize(ticks);
         frameskip = ticks;
+        destroyStepGraphs();
+    }
+
+    bool getPackState() const { return packState; }
+
+    void setPackState(bool enabled)
+    {
+        if (packState == enabled) return;
+        packState = enabled;
+        destroyStepGraphs();
+        if (enabled)
+        {
+            io.packState(env.getDeviceState());
+            io.packTransitionState(env.getDeviceState(), 1);
+        }
+    }
+
+    bool getTransitionObsDoneOnly() const { return transitionObsDoneOnly; }
+
+    void setTransitionObsDoneOnly(bool enabled)
+    {
+        if (transitionObsDoneOnly == enabled) return;
+        transitionObsDoneOnly = enabled;
+        destroyStepGraphs();
     }
 };
 
@@ -1045,7 +1207,7 @@ PYBIND11_MODULE(_carl, m)
         });
 
     py::class_<EnvWrapper>(m, "Env")
-        .def(py::init<int, int, int, int, int, bool, bool, bool, bool, bool, bool>(),
+        .def(py::init<int, int, int, int, int, bool, bool, bool, bool, bool, bool, bool, bool>(),
              py::arg("n_sim"), py::arg("n_blue"),
              py::arg("n_orange"), py::arg("seed"),
              py::arg("frameskip") = 1,
@@ -1054,7 +1216,9 @@ PYBIND11_MODULE(_carl, m)
              py::arg("previous_controls") = false,
              py::arg("capture_ball_touches") = false,
              py::arg("capture_events") = false,
-             py::arg("boost_pad_timers") = false)
+             py::arg("boost_pad_timers") = false,
+             py::arg("pack_state") = true,
+             py::arg("transition_obs_done_only") = false)
         .def_property_readonly("events", &EnvWrapper::getEvents,
              py::return_value_policy::reference_internal)
 
@@ -1078,7 +1242,8 @@ PYBIND11_MODULE(_carl, m)
              py::arg("orange_score") = py::none(),
              py::arg("episode_ticks") = py::none(),
              py::arg("simulation_indices") = py::none(),
-             py::arg("reset_mask") = py::none())
+             py::arg("reset_mask") = py::none(),
+             py::arg("source_indices") = py::none())
 
         .def("set_ball", &EnvWrapper::setBall,
              py::arg("position"),
@@ -1113,6 +1278,7 @@ PYBIND11_MODULE(_carl, m)
         .def("get_transition_episode_ticks",    &EnvWrapper::getTransitionEpisodeTicks)
         .def("get_overtime",                    &EnvWrapper::getOvertime)
         .def("get_transition_overtime",         &EnvWrapper::getTransitionOvertime)
+        .def("get_transition_car_touches",      &EnvWrapper::getTransitionCarTouches)
 
         .def_property("max_ticks", nullptr, &EnvWrapper::setMaxTicks)
         .def_property("overtime_timeout_ticks", nullptr,
@@ -1121,6 +1287,11 @@ PYBIND11_MODULE(_carl, m)
                       &EnvWrapper::setNoTouchTimeoutTicks)
         .def_property("frameskip", &EnvWrapper::getFrameskip,
                       &EnvWrapper::setFrameskip)
+        .def_property("pack_state", &EnvWrapper::getPackState,
+                      &EnvWrapper::setPackState)
+        .def_property("transition_obs_done_only",
+                      &EnvWrapper::getTransitionObsDoneOnly,
+                      &EnvWrapper::setTransitionObsDoneOnly)
 
         .def_property_readonly("obs_dim",     &EnvWrapper::getObsDim)
         .def_property_readonly("act_dim",     &EnvWrapper::getActDim)

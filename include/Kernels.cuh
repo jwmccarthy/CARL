@@ -46,7 +46,8 @@ __global__ void carDirectControlsKernel(
 __global__ void carArenaBroadPhaseKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
-    ArenaMesh* __restrict__ arena);
+    ArenaMesh* __restrict__ arena,
+    bool includeSleepingBalls = false);
 
 __global__ void carSuspensionTriKernel(
     GameState* __restrict__ state,
@@ -73,9 +74,24 @@ __global__ void carArenaSolveKernel(
     ArenaMesh* __restrict__ arena,
     EventBuffer events);
 
-__global__ void carCarBallSolveKernel(
+__global__ void carCarSolveKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
+    EventBuffer events);
+
+__global__ void ballArenaContactKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena);
+
+__global__ void ballSolveKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena,
+    EventBuffer events);
+
+__global__ void ballSolveNativeKernel(
+    GameState* __restrict__ state,
     ArenaMesh* __restrict__ arena,
     EventBuffer events);
 

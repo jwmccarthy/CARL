@@ -76,12 +76,18 @@ __global__ void beginStepKernel(
 __global__ void carArenaBroadPhaseKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
-    ArenaMesh* __restrict__ arena)
+    ArenaMesh* __restrict__ arena,
+    bool includeSleepingBalls)
 {
     int carIdx = blockIdx.x * blockDim.x + threadIdx.x;
     if (carIdx >= state->nTotalCars) return;
 
     carArenaBroadPhase(state, space, arena, carIdx);
+
+    if (carIdx < state->nSim)
+    {
+        ballArenaBroadPhase(state, space, arena, carIdx, includeSleepingBalls);
+    }
 }
 
 __global__ void carControlsKernel(
@@ -200,7 +206,52 @@ __global__ void carArenaSolveKernel(
     }
 }
 
-__global__ void carCarBallSolveKernel(
+__global__ void carCarSolveKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    EventBuffer events)
+{
+    const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (simIdx >= state->nSim) return;
+
+    solveCarCarForSim(state, space, simIdx, events);
+}
+
+__global__ void ballArenaContactKernel(
+    GameState* __restrict__ state,
+    Workspace* __restrict__ space,
+    ArenaMesh* __restrict__ arena)
+{
+    const int nTotalCars = state->nTotalCars;
+    const int nSim = state->nSim;
+    const int base = __ldg(&space->bp.triPrefix[nTotalCars]);
+    const int numPairs = __ldg(&space->bp.triPrefix[nTotalCars + nSim]) - base;
+    const int startIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    for (int i = startIdx; i < numPairs; i += stride)
+    {
+        const int2 found = binarySearchWithValue(
+            space->bp.triPrefix + nTotalCars, nSim, base + i);
+        const int simIdx = found.x;
+        const int offset = (base + i) - found.y;
+        const int triIdx = __ldg(
+            &arena->ballTriIdx[space->ballHit.cellStart[simIdx] + offset]);
+
+        BallArenaContact contact;
+        if (sphereTriangleContact(
+            contact, state->ball.pos[simIdx], BALL_COLLISION_RADIUS, arena->ldg(triIdx)))
+        {
+            const int slot = atomicAdd(&space->ballHit.hitCount[simIdx], 1);
+            if (slot < MAX_BALL_ARENA_HITS)
+            {
+                space->ballHit.hitTris[simIdx * MAX_BALL_ARENA_HITS + slot] = triIdx;
+            }
+        }
+    }
+}
+
+__global__ void ballSolveKernel(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
     ArenaMesh* __restrict__ arena,
@@ -209,8 +260,18 @@ __global__ void carCarBallSolveKernel(
     const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
     if (simIdx >= state->nSim) return;
 
-    solveCarCarForSim(state, space, simIdx, events);
-    solveBallForSim(state, arena, simIdx, events.touches, events);
+    solveBallForSimImpl<false>(state, arena, simIdx, events.touches, events, space);
+}
+
+__global__ void ballSolveNativeKernel(
+    GameState* __restrict__ state,
+    ArenaMesh* __restrict__ arena,
+    EventBuffer events)
+{
+    const int simIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (simIdx >= state->nSim) return;
+
+    solveBallForSimImpl<true>(state, arena, simIdx, events.touches, events);
 }
 
 __global__ void integrateCarsKernel(GameState* __restrict__ state)

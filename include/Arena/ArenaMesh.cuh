@@ -35,6 +35,7 @@ struct ArenaMesh
     DeviceArray<int> carTriIdx;
     DeviceArray<int> ballTriIdx;
     DeviceArray<int> prefix;
+    DeviceArray<int> ballPrefix;
 
     ArenaMesh();
 

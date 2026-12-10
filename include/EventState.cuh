@@ -9,6 +9,7 @@
 class EventState
 {
     cudaStream_t stream;
+    cudaEvent_t syncEvent = nullptr;
 
     bool captureEvents;
     bool captureTouches;
@@ -19,7 +20,7 @@ class EventState
 
     std::vector<cudaStream_t> consumers;
 
-    void waitForConsumers();
+    void orderStreams(cudaStream_t consumer, cudaStream_t producer);
 
 public:
     DeviceArray<int> carFlags;
@@ -52,8 +53,14 @@ public:
         cudaStream_t stream,
         bool captureEvents,
         bool captureTouches);
+    ~EventState();
+
+    EventState(const EventState&) = delete;
+    EventState& operator=(const EventState&) = delete;
 
     void resize(int frameskip);
+    void waitForConsumers();
+    void clearBuffers();
     void clear();
     void reset();
     void acquire(intptr_t consumerStream);
