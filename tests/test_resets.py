@@ -107,6 +107,16 @@ def sequential_reset(env, values, indices):
         )
 
 
+def masked_provider(values, mask, eligible, **extra):
+    return values | {"reset_mask": eligible & mask, **extra}
+
+
+def capture_touches(history, ctx):
+    touches = ctx.current.car_ball_touches
+    history.append(touches.clone())
+    return torch.zeros_like(touches, dtype=torch.float32)
+
+
 def reset_provider(mask, *, typed, masked=False):
     indices = None if masked else mask.nonzero().flatten()
     count = len(mask) if masked else len(indices)
@@ -199,13 +209,20 @@ def reset_on_alternate_stream(*, capsules, masked=False):
 
 class ResetTests(unittest.TestCase):
 
-    def make_env(self, **kwargs):
+    def make_env(
+        self,
+        *,
+        n_sim=2,
+        frameskip=1,
+        no_touch_timeout_ticks=1,
+        **kwargs,
+    ):
         env = CARLTorchVectorEnv(
-            n_sim=2,
+            n_sim=n_sim,
             n_blue=1,
             n_orange=1,
-            frameskip=1,
-            no_touch_timeout_ticks=1,
+            frameskip=frameskip,
+            no_touch_timeout_ticks=no_touch_timeout_ticks,
             **kwargs,
         )
         self.addCleanup(env.close)
@@ -558,6 +575,94 @@ class ResetTests(unittest.TestCase):
         env.reset()
         self.assertEqual(env.drain_episode_reports(), {"reward": [], "length": []})
 
+    def test_source_indices_reset_matches_gathered_reset(self):
+        n_sim, bank_size = 8, 12
+        bank = reset_inputs(bank_size, 2)
+        offsets = torch.arange(bank_size, device="cuda", dtype=torch.float32)
+        bank["ball_position"][:, 0] = offsets * 50.0
+        bank["car_position"][:, :, 1] = offsets[:, None] * -40.0 - 500.0
+
+        source_indices = torch.tensor(
+            [11, 0, 5, 3, 9, 2, 7, 4], device="cuda", dtype=torch.int64,
+        )
+        mask = torch.tensor(
+            [True, False, True, False, True, False, False, True], device="cuda",
+        )
+        gathered = {k: v[source_indices] for k, v in bank.items()}
+
+        common = {
+            "n_sim": n_sim,
+            "seed": 7,
+            "frameskip": 4,
+            "max_ticks": 8,
+            "no_touch_timeout_ticks": None,
+            "normalize": True,
+            "discrete_actions": True,
+            "masked_resets": True,
+        }
+        ref_env = self.make_env(
+            **common, reset_state_provider=partial(masked_provider, gathered, mask),
+        )
+        fast_env = self.make_env(
+            **common,
+            reset_state_provider=partial(
+                masked_provider, bank, mask, source_indices=source_indices,
+            ),
+        )
+
+        self.assert_equal(fast_env.reset(), ref_env.reset())
+
+        actions = torch.zeros(
+            (ref_env.n_envs, len(carl.ACTION_NVECS)), dtype=torch.int32, device="cuda",
+        )
+        for _ in range(5):
+            self.assert_equal(fast_env.step(actions)[:4], ref_env.step(actions)[:4])
+
+    def test_fast_pack_flags_match_reference(self):
+        touches = []
+        common = {
+            "n_sim": 16,
+            "seed": 11,
+            "frameskip": 4,
+            "max_ticks": 8,
+            "no_touch_timeout_ticks": None,
+            "normalize": True,
+            "discrete_actions": True,
+            "defer_episode_reporting": True,
+        }
+        ref_env = self.make_env(
+            **common, reward_funcs=[partial(capture_touches, touches)],
+        )
+        fast_env = self.make_env(
+            **common,
+            copy_outputs=False,
+            pack_state=False,
+            transition_obs_done_only=True,
+            track_episode_reports=False,
+        )
+
+        self.assert_equal(fast_env.reset(), ref_env.reset())
+
+        actions = torch.zeros(
+            (ref_env.n_envs, len(carl.ACTION_NVECS)), dtype=torch.int32, device="cuda",
+        )
+        actions[:, 0] = 2  # throttle forward
+        actions[:, 5] = 1  # boost
+
+        for _ in range(10):
+            ref_obs, _, ref_term, ref_trunc, ref_info = ref_env.step(actions)
+            fast_obs, _, fast_term, fast_trunc, fast_info = fast_env.step(actions)
+            done = ref_term | ref_trunc
+
+            self.assert_equal(
+                (fast_obs, fast_term, fast_trunc),
+                (ref_obs, ref_term, ref_trunc),
+            )
+            self.assert_equal(fast_env.transition_car_touches, touches[-1])
+            self.assert_equal(
+                fast_info["final_obs"][done], ref_info["final_obs"][done],
+            )
+
 
 class FixedShapeOnly(TorchDispatchMode):
     """Fail on scalar readback or dynamic compaction in the masked wrapper path."""
@@ -701,95 +806,6 @@ class ResetValidationTests(unittest.TestCase):
         self.assertEqual(args[0].shape, (2, 3))
         self.assertIsNone(kwargs["reset_mask"])
         torch.testing.assert_close(kwargs["simulation_indices"], torch.tensor([0, 2]))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-class BankResetAndFastPackTests(unittest.TestCase):
-    def test_source_indices_reset_matches_gathered_reset(self):
-        n_sim, bank_size = 8, 12
-        bank = reset_inputs(bank_size, 2, device="cuda")
-        bank["ball_position"][:, 0] = torch.arange(bank_size, device="cuda", dtype=torch.float32) * 50.0
-        bank["car_position"][:, :, 1] = (
-            torch.arange(bank_size, device="cuda", dtype=torch.float32)[:, None] * -40.0 - 500.0
-        )
-
-        source_indices = torch.tensor([11, 0, 5, 3, 9, 2, 7, 4], device="cuda", dtype=torch.int64)
-        mask = torch.tensor([True, False, True, False, True, False, False, True], device="cuda")
-
-        gathered = {k: v[source_indices] for k, v in bank.items()}
-
-        def ref_provider(m):
-            return gathered | {"reset_mask": m & mask}
-
-        def bank_provider(m):
-            return bank | {"reset_mask": m & mask, "source_indices": source_indices}
-
-        ref_env = CARLTorchVectorEnv(
-            n_sim=n_sim, n_blue=1, n_orange=1, seed=7, frameskip=4,
-            normalize=True, discrete_actions=True, masked_resets=True,
-            reset_state_provider=ref_provider,
-        )
-        fast_env = CARLTorchVectorEnv(
-            n_sim=n_sim, n_blue=1, n_orange=1, seed=7, frameskip=4,
-            normalize=True, discrete_actions=True, masked_resets=True,
-            reset_state_provider=bank_provider,
-        )
-        try:
-            ref_obs = ref_env.reset()
-            fast_obs = fast_env.reset()
-            torch.testing.assert_close(fast_obs, ref_obs, rtol=0, atol=0)
-
-            actions = torch.zeros((ref_env.n_envs, len(carl.ACTION_NVECS)), dtype=torch.int32, device="cuda")
-            for _ in range(5):
-                r = ref_env.step(actions)
-                f = fast_env.step(actions)
-                torch.testing.assert_close(f[0], r[0], rtol=0, atol=0)
-                torch.testing.assert_close(f[1], r[1], rtol=0, atol=0)
-                torch.testing.assert_close(f[2], r[2], rtol=0, atol=0)
-                torch.testing.assert_close(f[3], r[3], rtol=0, atol=0)
-        finally:
-            ref_env.close()
-            fast_env.close()
-
-    def test_pack_state_false_and_done_only_transition_obs_match_reference(self):
-        n_sim = 16
-        ref_touches = []
-
-        def record_touches(ctx):
-            ref_touches.append(ctx.current.car_ball_touches.clone())
-            return torch.zeros((n_sim, 2), device="cuda")
-
-        ref_env = CARLTorchVectorEnv(
-            n_sim=n_sim, n_blue=1, n_orange=1, seed=11, frameskip=4, max_ticks=8,
-            normalize=True, discrete_actions=True, defer_episode_reporting=True,
-            reward_funcs=[record_touches],
-        )
-        fast_env = CARLTorchVectorEnv(
-            n_sim=n_sim, n_blue=1, n_orange=1, seed=11, frameskip=4, max_ticks=8,
-            normalize=True, discrete_actions=True, defer_episode_reporting=True,
-            copy_outputs=False, pack_state=False, transition_obs_done_only=True,
-            track_episode_reports=False,
-        )
-        try:
-            torch.testing.assert_close(fast_env.reset(), ref_env.reset(), rtol=0, atol=0)
-            actions = torch.zeros((ref_env.n_envs, len(carl.ACTION_NVECS)), dtype=torch.int32, device="cuda")
-            actions[:, 0] = 2  # throttle forward
-            actions[:, 5] = 1  # boost
-            for _ in range(10):
-                r_obs, _, r_term, r_trunc, r_info = ref_env.step(actions)
-                f_obs, _, f_term, f_trunc, f_info = fast_env.step(actions)
-                torch.testing.assert_close(f_obs, r_obs, rtol=0, atol=0)
-                torch.testing.assert_close(f_term, r_term, rtol=0, atol=0)
-                torch.testing.assert_close(f_trunc, r_trunc, rtol=0, atol=0)
-                torch.testing.assert_close(fast_env.transition_car_touches, ref_touches[-1], rtol=0, atol=0)
-                done = r_term | r_trunc
-                if done.any():
-                    torch.testing.assert_close(
-                        f_info["final_obs"][done], r_info["final_obs"][done], rtol=0, atol=0,
-                    )
-        finally:
-            ref_env.close()
-            fast_env.close()
 
 
 if __name__ == "__main__":

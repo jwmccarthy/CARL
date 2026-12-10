@@ -22,6 +22,7 @@
 
 #include <cassert>
 
+#include "AABB.cuh"
 #include "Arena/ArenaMesh.cuh"
 #include "Cuda/Math.cuh"
 #include "RLConstants.cuh"
@@ -260,16 +261,10 @@ CARL_D CARL_FI bool sphereTriangleContact(
     const Tri& tri)
 {
     const float contactRadius = radius + BALL_ARENA_CONTACT_BREAK;
-    const float aabbMargin = contactRadius + 1e-3f;
-    if (center.x + aabbMargin < fminf(tri.v0.x, fminf(tri.v1.x, tri.v2.x))
-        || center.x - aabbMargin > fmaxf(tri.v0.x, fmaxf(tri.v1.x, tri.v2.x))
-        || center.y + aabbMargin < fminf(tri.v0.y, fminf(tri.v1.y, tri.v2.y))
-        || center.y - aabbMargin > fmaxf(tri.v0.y, fmaxf(tri.v1.y, tri.v2.y))
-        || center.z + aabbMargin < fminf(tri.v0.z, fminf(tri.v1.z, tri.v2.z))
-        || center.z - aabbMargin > fmaxf(tri.v0.z, fmaxf(tri.v1.z, tri.v2.z)))
-    {
-        return false;
-    }
+    const AABB sphereBox = sphereAABB(center, contactRadius + 1e-3f);
+    const AABB triBox = triAABB(tri.v0, tri.v1, tri.v2);
+
+    if (!testAABBOverlap(sphereBox, triBox)) return false;
 
     const Vec3 point = closestPointOnTriangle(
         center, tri.v0, tri.v1, tri.v2);

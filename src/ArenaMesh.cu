@@ -40,7 +40,7 @@ ArenaMesh::ArenaMesh()
     cellLow = DeviceArray(hCellLow);
 
     carTriIdx = DeviceArray(hTriIdx);
-    prefix = DeviceArray(hPrefix);
+    carPrefix = DeviceArray(hPrefix);
 
     triAngs = DeviceArray(hAngles);
 

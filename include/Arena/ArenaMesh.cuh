@@ -34,14 +34,14 @@ struct ArenaMesh
 
     DeviceArray<int> carTriIdx;
     DeviceArray<int> ballTriIdx;
-    DeviceArray<int> prefix;
+    DeviceArray<int> carPrefix;
     DeviceArray<int> ballPrefix;
 
     ArenaMesh();
 
     CARL_D CARL_FI int numTrisInCell(int c) const
     {
-        return prefix[c + 1] - prefix[c];
+        return carPrefix[c + 1] - carPrefix[c];
     }
 
     CARL_D CARL_FI AABB getTriAABB(int tri) const
