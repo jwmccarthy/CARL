@@ -132,6 +132,16 @@ struct __align__(16) Vec3
         return x >= s && y >= s && z >= s;
     }
 
+    CARL_HD CARL_FI bool gte(const Vec3& v) const
+    {
+        return x >= v.x && y >= v.y && z >= v.z;
+    }
+
+    CARL_HD CARL_FI bool lte(const Vec3& v) const
+    {
+        return x <= v.x && y <= v.y && z <= v.z;
+    }
+
     CARL_HD CARL_FI Vec3 max(const Vec3& v) const
     {
         return { fmaxf(x, v.x), fmaxf(y, v.y), fmaxf(z, v.z) };

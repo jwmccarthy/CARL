@@ -47,10 +47,8 @@ RLEnvironment::RLEnvironment(
     , carTriCandPrefix(
         h_space.bp.numTris,
         h_space.bp.triPrefix,
-        h_state.nTotalCars + 1)
+        h_state.nTotalCars + h_state.nSim + 1)
 {
-    const int blockDim = 256;
-
     cudaMallocCopy(d_state, h_state);
     cudaMallocCopy(d_space, h_space);
     cudaMallocCopy(d_arena, h_arena);
@@ -63,7 +61,7 @@ RLEnvironment::RLEnvironment(
         .setStream(stream);
 
     threadPerCarKernelConfig
-        .setBlockDim(blockDim)
+        .setBlockDim(128)
         .setGridFromThreads(h_state.nTotalCars)
         .setStream(stream);
 
@@ -73,8 +71,8 @@ RLEnvironment::RLEnvironment(
         .setStream(stream);
 
     solveKernelConfig
-        .setBlockDim(blockDim)
-        .setGridFromSMs(3)
+        .setBlockDim(64)
+        .setGridFromThreads(h_state.nTotalCars)
         .setStream(stream);
 
     boostPadKernelConfig
@@ -98,10 +96,10 @@ void RLEnvironment::beginStep()
         beginStepKernel, d_state, d_space);
 }
 
-void RLEnvironment::stepBroadSusp()
+void RLEnvironment::stepBroadSusp(bool includeSleepingBalls)
 {
     threadPerCarKernelConfig.launch(
-        carArenaBroadPhaseKernel, d_state, d_space, d_arena);
+        carArenaBroadPhaseKernel, d_state, d_space, d_arena, includeSleepingBalls);
 
     carTriCandPrefix.scanOnStream(stream);
 
@@ -147,7 +145,21 @@ void RLEnvironment::stepCarManifoldSolve(EventBuffer events)
 void RLEnvironment::stepCarCarSolve(EventBuffer events)
 {
     threadPerSimKernelConfig.launch(
-        carCarBallSolveKernel, d_state, d_space, d_arena, events);
+        carCarSolveKernel, d_state, d_space, events);
+
+    if (h_arena.hasNativeMetadata)
+    {
+        threadPerSimKernelConfig.launch(
+            ballSolveNativeKernel, d_state, d_arena, events);
+    }
+    else
+    {
+        carTriPairKernelConfig.launch(
+            ballArenaContactKernel, d_state, d_space, d_arena);
+
+        threadPerSimKernelConfig.launch(
+            ballSolveKernel, d_state, d_space, d_arena, events);
+    }
 }
 
 void RLEnvironment::integrateCars()
@@ -171,7 +183,7 @@ void RLEnvironment::stepBoostPad()
 void RLEnvironment::step(const DiscreteControls* actions, EventBuffer events)
 {
     PROFILE("init step",      beginStep());
-    PROFILE("broad+susp",     stepBroadSusp());
+    PROFILE("broad+susp",     stepBroadSusp(events.enabled()));
     PROFILE("controls",       stepControls(actions, events));
     PROFILE("narrow",         stepNarrow());
     PROFILE("manifold+solve", stepCarManifoldSolve(events));
@@ -185,7 +197,7 @@ void RLEnvironment::step(
     const ContinuousControls* actions, EventBuffer events)
 {
     PROFILE("init step",      beginStep());
-    PROFILE("broad+susp",     stepBroadSusp());
+    PROFILE("broad+susp",     stepBroadSusp(events.enabled()));
     PROFILE("controls",       stepControls(actions, events));
     PROFILE("narrow",         stepNarrow());
     PROFILE("manifold+solve", stepCarManifoldSolve(events));
@@ -206,7 +218,7 @@ void RLEnvironment::reset()
 void RLEnvironment::step(const CarControls *actions, EventBuffer events)
 {
     PROFILE("init step", beginStep());
-    PROFILE("broad+susp", stepBroadSusp());
+    PROFILE("broad+susp", stepBroadSusp(events.enabled()));
     PROFILE("controls", stepControls(actions, events));
     PROFILE("narrow", stepNarrow());
     PROFILE("manifold+solve", stepCarManifoldSolve(events));

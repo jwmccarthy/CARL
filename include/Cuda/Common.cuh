@@ -30,9 +30,11 @@
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemset hipMemset
+#define cudaMemsetAsync hipMemsetAsync
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamWaitEvent hipStreamWaitEvent
 #else
 #include <cuda_runtime.h>
 #endif
@@ -42,6 +44,7 @@
 #define CARL_C  __constant__
 #define CARL_HD CARL_H CARL_D
 #define CARL_FI __forceinline__
+#define CARL_NI __noinline__
 
 #ifdef CARL_USE_HIP
 #define CARL_CONSTEXPR constexpr

@@ -255,7 +255,7 @@ CARL_D CARL_FI void testArenaWheels(
     RayHit best[NUM_WHEELS])
 {
     const int cellIdx = __ldg(&space->bp.cellIdx[carIdx]);
-    const int triStart = __ldg(&arena->prefix[cellIdx]);
+    const int triStart = __ldg(&arena->carPrefix[cellIdx]);
     const int triCount = __ldg(&space->bp.numTris[carIdx]);
 
     for (int i = 0; i < triCount; i++)
@@ -301,7 +301,7 @@ CARL_D CARL_FI void testArenaWheelPair(
 {
     const CarPose pose = loadCarPose(state, carIdx);
     const Vec3 rayDir = pose.rot.toWorld(WORLD_Z).neg();
-    const int triStart = __ldg(&arena->prefix[__ldg(&space->bp.cellIdx[carIdx])]);
+    const int triStart = __ldg(&arena->carPrefix[__ldg(&space->bp.cellIdx[carIdx])]);
 
     Vec3 v0, edge1, edge2;
     loadCandidateTriangle(arena, triStart + offset, v0, edge1, edge2);
@@ -335,7 +335,7 @@ CARL_D CARL_FI void resolveArenaWheelHits(
     int carIdx,
     RayHit best[NUM_WHEELS])
 {
-    const int triStart = __ldg(&arena->prefix[__ldg(&space->bp.cellIdx[carIdx])]);
+    const int triStart = __ldg(&arena->carPrefix[__ldg(&space->bp.cellIdx[carIdx])]);
 
     #pragma unroll
     for (int w = 0; w < NUM_WHEELS; w++)

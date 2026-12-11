@@ -3,15 +3,12 @@
 #include <stdexcept>
 #include <algorithm>
 
-static void orderStreams(cudaStream_t consumer, cudaStream_t producer)
+void EventState::orderStreams(cudaStream_t consumer, cudaStream_t producer)
 {
     if (consumer == producer) return;
 
-    cudaEvent_t ready;
-    CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventRecord(ready, producer));
-    CUDA_CHECK(cudaStreamWaitEvent(consumer, ready, 0));
-    CUDA_CHECK(cudaEventDestroy(ready));
+    CUDA_CHECK(cudaEventRecord(syncEvent, producer));
+    CUDA_CHECK(cudaStreamWaitEvent(consumer, syncEvent, 0));
 }
 
 void EventState::acquire(intptr_t consumerStream)
@@ -48,7 +45,16 @@ EventState::EventState(
     , nSim(nSim)
     , nCars(nCars)
 {
+    CUDA_CHECK(cudaEventCreateWithFlags(&syncEvent, cudaEventDisableTiming));
     resize(frameskip);
+}
+
+EventState::~EventState()
+{
+    if (syncEvent)
+    {
+        CUDA_CHECK(cudaEventDestroy(syncEvent));
+    }
 }
 
 void EventState::resize(int frameskip)
@@ -114,10 +120,8 @@ void EventState::resize(int frameskip)
     clear();
 }
 
-void EventState::clear()
+void EventState::clearBuffers()
 {
-    waitForConsumers();
-
     if (captureEvents)
     {
         const size_t carBytes = carFlags.count * sizeof(int);
@@ -141,6 +145,12 @@ void EventState::clear()
         CUDA_CHECK(cudaMemsetAsync(touchTickSpeed.ptr, 0, touchTickSpeed.count * sizeof(float), stream));
         CUDA_CHECK(cudaMemsetAsync(touchTickSpeedBefore.ptr, 0, touchTickSpeedBefore.count * sizeof(float), stream));
     }
+}
+
+void EventState::clear()
+{
+    waitForConsumers();
+    clearBuffers();
 }
 
 void EventState::reset()

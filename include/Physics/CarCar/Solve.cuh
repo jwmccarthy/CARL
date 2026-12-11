@@ -54,7 +54,7 @@ CARL_D CARL_FI void applyPairResult(
     clampSolverVelocity(bodyB);
 }
 
-CARL_D CARL_FI void solveCarCarPair(
+CARL_D CARL_NI void solveCarCarPair(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
     int pairIdx,
@@ -81,7 +81,7 @@ CARL_D CARL_FI void solveCarCarForSim(
     }
 }
 
-CARL_D CARL_FI void solveCarCarPair(
+CARL_D CARL_NI void solveCarCarPair(
     GameState* __restrict__ state,
     Workspace* __restrict__ space,
     int pairIdx,
